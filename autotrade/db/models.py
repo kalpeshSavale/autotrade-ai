@@ -48,13 +48,20 @@ class Candle(BaseModel):
 
 
 class Signal(BaseModel):
+    """A trade idea from a strategy. It is NOT an order.
+
+    `timestamp` is the START time of the closed candle that produced it; the
+    signal is only known once that candle has closed (start + interval).
+    """
+
     signal_id: str = Field(default_factory=lambda: new_id("SIG"))
     symbol: str
     timestamp: UtcDatetime
     strategy: str
-    side: Side
-    price: float | None = None
-    reason: str = ""
+    side: Literal["LONG", "SHORT"]
+    price: float = Field(gt=0)  # close of the signal candle
+    reason: str = Field(min_length=1)  # human-readable explanation
+    indicators: dict[str, float] = Field(default_factory=dict)
     created_at: UtcDatetime = Field(default_factory=_now)
 
 

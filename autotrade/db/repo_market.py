@@ -14,6 +14,7 @@ from autotrade.db.repo_base import Repository, to_document
 from autotrade.timeutils import ensure_utc
 
 CANDLE_FIELDS = ["timestamp", "open", "high", "low", "close", "volume"]
+DEFAULT_INTERVAL = "FIVE_MINUTE"
 
 
 class CandleRepository(Repository[Candle]):
@@ -21,10 +22,10 @@ class CandleRepository(Repository[Candle]):
     model = Candle
 
     def upsert_many(self, candles: Iterable[Candle]) -> int:
-        """Insert or update candles (no duplicates thanks to symbol+timestamp).
+        """Insert or update candles (no duplicates thanks to symbol+interval+timestamp).
         Returns how many were newly inserted or changed."""
         ops = [
-            UpdateOne({"symbol": c.symbol, "timestamp": c.timestamp},
+            UpdateOne({"symbol": c.symbol, "interval": c.interval, "timestamp": c.timestamp},
                       {"$set": to_document(c)}, upsert=True)
             for c in candles
         ]
@@ -33,7 +34,7 @@ class CandleRepository(Repository[Candle]):
         result = self.collection.bulk_write(ops, ordered=False)
         return result.upserted_count + result.modified_count
 
-    def upsert_dataframe(self, symbol: str, frame: pd.DataFrame, interval: str = "FIVE_MINUTE") -> int:
+    def upsert_dataframe(self, symbol: str, frame: pd.DataFrame, interval: str = DEFAULT_INTERVAL) -> int:
         """Save a DataFrame from CandleFetcher.fetch()."""
         candles = [
             Candle(symbol=symbol, interval=interval, timestamp=row.timestamp.to_pydatetime(),
@@ -42,18 +43,25 @@ class CandleRepository(Repository[Candle]):
         ]
         return self.upsert_many(candles)
 
-    def find_range(self, symbol: str, start: datetime, end: datetime) -> list[Candle]:
-        query = {"symbol": symbol, "timestamp": {"$gte": ensure_utc(start), "$lte": ensure_utc(end)}}
+    def find_range(
+        self, symbol: str, start: datetime, end: datetime, interval: str = DEFAULT_INTERVAL
+    ) -> list[Candle]:
+        query = {"symbol": symbol, "interval": interval,
+                 "timestamp": {"$gte": ensure_utc(start), "$lte": ensure_utc(end)}}
         return self._load_many(self.collection.find(query).sort("timestamp", ASCENDING))
 
-    def find_dataframe(self, symbol: str, start: datetime, end: datetime) -> pd.DataFrame:
-        rows = [c.model_dump(include=set(CANDLE_FIELDS)) for c in self.find_range(symbol, start, end)]
+    def find_dataframe(
+        self, symbol: str, start: datetime, end: datetime, interval: str = DEFAULT_INTERVAL
+    ) -> pd.DataFrame:
+        candles = self.find_range(symbol, start, end, interval)
+        rows = [c.model_dump(include=set(CANDLE_FIELDS)) for c in candles]
         frame = pd.DataFrame(rows, columns=CANDLE_FIELDS)
         frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
         return frame
 
-    def latest_timestamp(self, symbol: str) -> datetime | None:
-        doc = self.collection.find_one({"symbol": symbol}, sort=[("timestamp", DESCENDING)])
+    def latest_timestamp(self, symbol: str, interval: str = DEFAULT_INTERVAL) -> datetime | None:
+        doc = self.collection.find_one({"symbol": symbol, "interval": interval},
+                                       sort=[("timestamp", DESCENDING)])
         candle = self._load(doc)
         return candle.timestamp if candle else None
 

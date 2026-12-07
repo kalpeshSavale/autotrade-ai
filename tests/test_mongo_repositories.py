@@ -56,8 +56,9 @@ def test_ping_with_mongomock(mongo_client) -> None:
 
 def test_indexes_created(db) -> None:
     info = db[mongo.CANDLES].index_information()
-    assert info["uniq_symbol_timestamp"]["unique"] is True
-    assert info["uniq_symbol_timestamp"]["key"] == [("symbol", 1), ("timestamp", 1)]
+    index = info["uniq_symbol_interval_timestamp"]
+    assert index["unique"] is True
+    assert index["key"] == [("symbol", 1), ("interval", 1), ("timestamp", 1)]
     for collection, _, options in mongo.INDEXES:
         assert options["name"] in db[collection].index_information()
 
@@ -67,11 +68,43 @@ def test_ensure_indexes_is_repeatable(db) -> None:
     mongo.ensure_indexes(db)
 
 
+def test_ensure_indexes_drops_old_phase2_candle_index(mongo_client) -> None:
+    db = mongo_client["upgrade_test"]
+    db[mongo.CANDLES].create_index([("symbol", 1), ("timestamp", 1)], unique=True,
+                                   name="uniq_symbol_timestamp")
+    mongo.ensure_indexes(db)
+    info = db[mongo.CANDLES].index_information()
+    assert "uniq_symbol_timestamp" not in info
+    assert "uniq_symbol_interval_timestamp" in info
+
+
 def test_candle_unique_index_blocks_duplicates(db) -> None:
-    doc = {"symbol": "SBIN", "timestamp": T0}
+    doc = {"symbol": "SBIN", "interval": "FIVE_MINUTE", "timestamp": T0}
     db[mongo.CANDLES].insert_one(dict(doc))
     with pytest.raises(DuplicateKeyError):
         db[mongo.CANDLES].insert_one(dict(doc))
+
+
+def test_candle_index_allows_same_time_in_different_interval(db) -> None:
+    db[mongo.CANDLES].insert_one({"symbol": "SBIN", "interval": "FIVE_MINUTE", "timestamp": T0})
+    db[mongo.CANDLES].insert_one({"symbol": "SBIN", "interval": "FIFTEEN_MINUTE", "timestamp": T0})
+    assert db[mongo.CANDLES].count_documents({}) == 2
+
+
+def test_repository_keeps_intervals_separate(repos) -> None:
+    five = candle(0, close=100.0)
+    fifteen = five.model_copy(update={"interval": "FIFTEEN_MINUTE", "close": 150.0})
+    assert repos.candles.upsert_many([five, fifteen]) == 2
+    assert repos.candles.count() == 2
+    end = T0 + timedelta(hours=1)
+    assert [c.close for c in repos.candles.find_range("SBIN", T0, end)] == [100.0]
+    assert [c.close for c in repos.candles.find_range("SBIN", T0, end, "FIFTEEN_MINUTE")] == [150.0]
+    assert repos.candles.find_dataframe("SBIN", T0, end, "FIFTEEN_MINUTE")["close"].tolist() == [150.0]
+    assert repos.candles.latest_timestamp("SBIN", "FIFTEEN_MINUTE") == T0
+    assert repos.candles.latest_timestamp("SBIN", "ONE_DAY") is None
+    # updating the 15-min candle leaves the 5-min one alone
+    repos.candles.upsert_many([fifteen.model_copy(update={"close": 155.0})])
+    assert repos.candles.find_range("SBIN", T0, end)[0].close == 100.0
 
 
 # ---------- candles ----------
@@ -118,10 +151,13 @@ def test_naive_datetime_rejected() -> None:
 # ---------- signals, orders, trades ----------
 
 def test_signals(repos) -> None:
-    repos.signals.insert(Signal(symbol="SBIN", timestamp=T0, strategy="ema_cross", side="BUY", price=600))
-    repos.signals.insert(Signal(symbol="SBIN", timestamp=T0 + timedelta(minutes=5), strategy="ema_cross", side="SELL"))
+    first = repos.signals.insert(Signal(symbol="SBIN", timestamp=T0, strategy="ema_cross", side="LONG",
+                                        price=600, reason="test", indicators={"rsi": 61.2}))
+    repos.signals.insert(Signal(symbol="SBIN", timestamp=T0 + timedelta(minutes=5), strategy="ema_cross",
+                                side="SHORT", price=598, reason="test"))
     latest = repos.signals.find_for_symbol("SBIN")
-    assert [s.side for s in latest] == ["SELL", "BUY"]
+    assert [s.side for s in latest] == ["SHORT", "LONG"]
+    assert latest[1] == first  # indicator values survive the round trip
     assert len(repos.signals.find_between(T0, T0)) == 1
 
 

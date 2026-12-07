@@ -23,7 +23,10 @@ autotrade_ai/
 │   │   ├── candles.py         5-minute candle download (rate limit, retries) → UTC DataFrame
 │   │   └── nifty50.py         Load/refresh the NIFTY 50 list
 │   ├── indicators/            Technical indicators (EMA, RSI, VWAP, ...)
+│   │   └── technicals.py      EMA, RSI (Wilder), VWAP (daily IST reset), volume average
 │   ├── strategy/              Trading rules that produce buy/sell signals
+│   │   ├── base.py            Strategy interface (returns Signal objects)
+│   │   └── ema_vwap_rsi.py    EMA 9/21 cross + VWAP + RSI + volume (short off by default)
 │   ├── risk/                  Position sizing, stop-loss, daily loss limits
 │   ├── execution/             Order execution
 │   │   ├── factory.py         Always returns the paper executor; anything else raises

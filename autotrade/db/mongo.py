@@ -42,8 +42,8 @@ CLIENT_OPTIONS: dict[str, Any] = {
 
 # (collection, keys, options)
 INDEXES: list[tuple[str, list[tuple[str, int]], dict[str, Any]]] = [
-    (CANDLES, [("symbol", ASCENDING), ("timestamp", ASCENDING)],
-     {"unique": True, "name": "uniq_symbol_timestamp"}),
+    (CANDLES, [("symbol", ASCENDING), ("interval", ASCENDING), ("timestamp", ASCENDING)],
+     {"unique": True, "name": "uniq_symbol_interval_timestamp"}),
     (SIGNALS, [("signal_id", ASCENDING)], {"unique": True, "name": "uniq_signal_id"}),
     (SIGNALS, [("symbol", ASCENDING), ("timestamp", DESCENDING)], {"name": "symbol_time"}),
     (PAPER_ORDERS, [("paper_order_id", ASCENDING)], {"unique": True, "name": "uniq_order_id"}),
@@ -79,7 +79,17 @@ def ping(client: Any) -> bool:
     return client.admin.command("ping").get("ok") == 1
 
 
+# Old indexes that must be removed. The Phase 2 candle index (symbol+timestamp)
+# would wrongly stop us storing 5-min and 15-min candles for the same time.
+OBSOLETE_INDEXES: list[tuple[str, str]] = [
+    (CANDLES, "uniq_symbol_timestamp"),
+]
+
+
 def ensure_indexes(db: Database) -> None:
-    """Create all indexes. Safe to run every time (MongoDB skips existing ones)."""
+    """Create all indexes and drop obsolete ones. Safe to run every time."""
+    for collection, name in OBSOLETE_INDEXES:
+        if name in db[collection].index_information():
+            db[collection].drop_index(name)
     for collection, keys, options in INDEXES:
         db[collection].create_index(keys, **options)
