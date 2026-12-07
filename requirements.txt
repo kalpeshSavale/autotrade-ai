@@ -1,0 +1,13 @@
+pandas
+numpy
+pydantic
+pydantic-settings
+pymongo
+smartapi-python
+pyotp
+websocket-client
+logzero
+streamlit
+pytest
+mongomock
+python-dotenv

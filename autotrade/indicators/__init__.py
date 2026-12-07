@@ -1,0 +1,1 @@
+"""AutoTrade AI - indicators package."""
