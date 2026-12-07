@@ -11,3 +11,5 @@ streamlit
 pytest
 mongomock
 python-dotenv
+requests
+tzdata

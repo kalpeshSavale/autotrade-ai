@@ -1,0 +1,82 @@
+"""Repositories for simulated trading: paper orders, paper trades, positions,
+daily summaries. Nothing here talks to the broker."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import Literal
+
+from pymongo import ASCENDING, DESCENDING, ReturnDocument
+
+from autotrade.db import mongo
+from autotrade.db.models import DailySummary, PaperOrder, PaperTrade, Position
+from autotrade.db.repo_base import Repository, to_document
+from autotrade.timeutils import ensure_utc, utc_now
+
+OrderStatus = Literal["OPEN", "FILLED", "CANCELLED", "REJECTED"]
+
+
+class PaperOrderRepository(Repository[PaperOrder]):
+    collection_name = mongo.PAPER_ORDERS
+    model = PaperOrder
+
+    def get(self, paper_order_id: str) -> PaperOrder | None:
+        return self._load(self.collection.find_one({"paper_order_id": paper_order_id}))
+
+    def update_status(self, paper_order_id: str, status: OrderStatus) -> PaperOrder | None:
+        if status not in ("OPEN", "FILLED", "CANCELLED", "REJECTED"):
+            raise ValueError(f"Invalid status {status!r}")
+        doc = self.collection.find_one_and_update(
+            {"paper_order_id": paper_order_id},
+            {"$set": {"status": status, "updated_at": utc_now()}},
+            return_document=ReturnDocument.AFTER,
+        )
+        return self._load(doc)
+
+    def find_open(self) -> list[PaperOrder]:
+        return self._load_many(self.collection.find({"status": "OPEN"}).sort("created_at", ASCENDING))
+
+
+class PaperTradeRepository(Repository[PaperTrade]):
+    collection_name = mongo.PAPER_TRADES
+    model = PaperTrade
+
+    def find_between(self, start: datetime, end: datetime) -> list[PaperTrade]:
+        query = {"executed_at": {"$gte": ensure_utc(start), "$lte": ensure_utc(end)}}
+        return self._load_many(self.collection.find(query).sort("executed_at", ASCENDING))
+
+    def find_for_order(self, paper_order_id: str) -> list[PaperTrade]:
+        return self._load_many(self.collection.find({"paper_order_id": paper_order_id}))
+
+
+class PositionRepository(Repository[Position]):
+    collection_name = mongo.POSITIONS
+    model = Position
+
+    def upsert(self, position: Position) -> Position:
+        """Save the position for its symbol (one document per symbol)."""
+        position = Position.model_validate({**position.model_dump(), "updated_at": utc_now()})
+        self.collection.replace_one({"symbol": position.symbol}, to_document(position), upsert=True)
+        return position
+
+    def get(self, symbol: str) -> Position | None:
+        return self._load(self.collection.find_one({"symbol": symbol}))
+
+    def find_open(self) -> list[Position]:
+        return self._load_many(self.collection.find({"status": "OPEN"}).sort("symbol", ASCENDING))
+
+
+class DailySummaryRepository(Repository[DailySummary]):
+    collection_name = mongo.DAILY_SUMMARY
+    model = DailySummary
+
+    def upsert(self, summary: DailySummary) -> DailySummary:
+        summary = DailySummary.model_validate({**summary.model_dump(), "updated_at": utc_now()})
+        self.collection.replace_one({"trade_date": summary.trade_date}, to_document(summary), upsert=True)
+        return summary
+
+    def get(self, trade_date: str) -> DailySummary | None:
+        return self._load(self.collection.find_one({"trade_date": trade_date}))
+
+    def recent(self, limit: int = 30) -> list[DailySummary]:
+        return self._load_many(self.collection.find().sort("trade_date", DESCENDING).limit(limit))

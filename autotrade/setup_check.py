@@ -1,0 +1,207 @@
+"""Checks that the environment is ready: .env keys, MongoDB, SmartAPI login, candles.
+
+Used by scripts/check_setup.py. Secret values are never printed: results
+only say whether a key is present, and error messages are scrubbed of any
+secret value before display.
+"""
+
+from __future__ import annotations
+
+from datetime import timedelta
+from pathlib import Path
+from typing import Any, Callable, Literal
+
+import pyotp
+from pydantic import BaseModel, ValidationError
+from pymongo import MongoClient
+
+from autotrade.broker.instruments import Instrument, load_nse_equity_map
+from autotrade.broker.readonly_gateway import ReadOnlyGateway
+from autotrade.config import Settings
+from autotrade.data.candles import CandleFetcher
+from autotrade.db import mongo
+from autotrade.timeutils import IST, utc_now
+
+Status = Literal["PASS", "FAIL", "SKIP"]
+
+REQUIRED_KEYS = {
+    "ANGEL_API_KEY": "angel_api_key",
+    "ANGEL_CLIENT_CODE": "angel_client_code",
+    "ANGEL_PIN": "angel_pin",
+    "ANGEL_TOTP_SECRET": "angel_totp_secret",
+    "MONGODB_URI": "mongodb_uri",
+}
+TEST_SYMBOL = "RELIANCE"
+
+
+class CheckResult(BaseModel):
+    name: str
+    status: Status
+    detail: str = ""
+
+
+def _secret_values(settings: Settings | None) -> list[str]:
+    if settings is None:
+        return []
+    values = []
+    for field in REQUIRED_KEYS.values():
+        value = getattr(settings, field)
+        raw = value.get_secret_value() if hasattr(value, "get_secret_value") else value
+        if raw and len(str(raw)) >= 3:
+            values.append(str(raw))
+    return values
+
+
+def redact(text: str, settings: Settings | None, limit: int = 160) -> str:
+    """Remove any secret value from `text` and shorten it."""
+    for secret in _secret_values(settings):
+        text = text.replace(secret, "***")
+    return text if len(text) <= limit else text[: limit - 3] + "..."
+
+
+def _error(exc: BaseException, settings: Settings | None) -> str:
+    return redact(f"{type(exc).__name__}: {exc}", settings)
+
+
+def check_env_file(env_path: Path) -> CheckResult:
+    if env_path.exists():
+        return CheckResult(name=".env file", status="PASS", detail=str(env_path))
+    return CheckResult(name=".env file", status="FAIL", detail=f"{env_path} not found")
+
+
+def load_settings(settings_factory: Callable[[], Settings]) -> tuple[CheckResult, Settings | None]:
+    try:
+        settings = settings_factory()
+    except ValidationError as exc:
+        fields = ", ".join(str(e["loc"][0]).upper() for e in exc.errors() if e.get("loc"))
+        return CheckResult(name="Settings load", status="FAIL", detail=f"invalid: {fields}"), None
+    return CheckResult(name="Settings load", status="PASS",
+                       detail=f"EXECUTION_MODE={settings.execution_mode}"), settings
+
+
+def missing_keys(settings: Settings) -> list[str]:
+    """Names of required .env keys that are empty or absent."""
+    missing = []
+    for env_name, field in REQUIRED_KEYS.items():
+        value = getattr(settings, field)
+        raw = value.get_secret_value() if hasattr(value, "get_secret_value") else value
+        if not raw or not str(raw).strip():
+            missing.append(env_name)
+    return missing
+
+
+def check_env_keys(settings: Settings) -> CheckResult:
+    missing = missing_keys(settings)
+    if missing:
+        return CheckResult(name=".env keys", status="FAIL", detail="missing: " + ", ".join(missing))
+    return CheckResult(name=".env keys", status="PASS", detail=f"all {len(REQUIRED_KEYS)} present")
+
+
+def check_mongo(settings: Settings, client_factory: Callable[..., Any] = MongoClient) -> CheckResult:
+    try:
+        client = mongo.create_client(settings, client_factory=client_factory)
+        try:
+            mongo.ping(client)
+            mongo.ensure_indexes(mongo.get_database(client, settings))
+        finally:
+            client.close()
+    except Exception as exc:
+        return CheckResult(name="MongoDB ping + indexes", status="FAIL", detail=_error(exc, settings))
+    return CheckResult(name="MongoDB ping + indexes", status="PASS", detail=f"db '{settings.mongodb_db}'")
+
+
+def check_login(
+    settings: Settings,
+    gateway_factory: Callable[[str], ReadOnlyGateway],
+    totp_factory: Callable[[str], str] = lambda secret: pyotp.TOTP(secret).now(),
+) -> tuple[CheckResult, ReadOnlyGateway | None]:
+    name = "SmartAPI login"
+    try:
+        gateway = gateway_factory(settings.angel_api_key.get_secret_value())
+        response = gateway.login(
+            settings.angel_client_code,
+            settings.angel_pin.get_secret_value(),
+            totp_factory(settings.angel_totp_secret.get_secret_value()),
+        )
+    except Exception as exc:
+        return CheckResult(name=name, status="FAIL", detail=_error(exc, settings)), None
+    if not isinstance(response, dict) or response.get("status") is not True:
+        msg = response.get("message", "") if isinstance(response, dict) else "unexpected response"
+        code = response.get("errorcode", "") if isinstance(response, dict) else ""
+        return CheckResult(name=name, status="FAIL", detail=redact(f"{code} {msg}".strip(), settings)), None
+    return CheckResult(name=name, status="PASS", detail="session created"), gateway
+
+
+def check_candles(
+    gateway: ReadOnlyGateway,
+    instrument_loader: Callable[[], dict[str, Instrument]] = load_nse_equity_map,
+    fetcher_factory: Callable[[ReadOnlyGateway], CandleFetcher] = CandleFetcher,
+    now_factory: Callable[[], Any] = utc_now,
+    settings: Settings | None = None,
+) -> CheckResult:
+    """Fetch the last 7 days and report the most recent trading day."""
+    name = f"{TEST_SYMBOL} 5-min candles"
+    try:
+        instrument = instrument_loader().get(TEST_SYMBOL)
+        if instrument is None:
+            return CheckResult(name=name, status="FAIL", detail=f"{TEST_SYMBOL} not in scrip master")
+        end = now_factory()
+        frame = fetcher_factory(gateway).fetch(instrument, end - timedelta(days=7), end, "FIVE_MINUTE")
+    except Exception as exc:
+        return CheckResult(name=name, status="FAIL", detail=_error(exc, settings))
+    if frame.empty:
+        return CheckResult(name=name, status="FAIL", detail="no candles returned for the last 7 days")
+    ist_dates = frame["timestamp"].dt.tz_convert(IST).dt.date
+    last_day = ist_dates.max()
+    count = int((ist_dates == last_day).sum())
+    return CheckResult(name=name, status="PASS", detail=f"{count} candles on {last_day} (token {instrument.token})")
+
+
+def run_checks(
+    env_path: Path = Path(".env"),
+    settings_factory: Callable[[], Settings] = Settings,
+    mongo_client_factory: Callable[..., Any] = MongoClient,
+    gateway_factory: Callable[[str], ReadOnlyGateway] = lambda key: ReadOnlyGateway(api_key=key),
+    **candle_kwargs: Any,
+) -> list[CheckResult]:
+    results = [check_env_file(env_path)]
+    settings_result, settings = load_settings(settings_factory)
+    results.append(settings_result)
+    if settings is None:
+        return results + [CheckResult(name=n, status="SKIP", detail="settings failed")
+                          for n in (".env keys", "MongoDB ping + indexes", "SmartAPI login",
+                                    f"{TEST_SYMBOL} 5-min candles")]
+
+    results.append(check_env_keys(settings))
+    missing = missing_keys(settings)
+
+    if "MONGODB_URI" in missing:
+        results.append(CheckResult(name="MongoDB ping + indexes", status="SKIP", detail="MONGODB_URI missing"))
+    else:
+        results.append(check_mongo(settings, mongo_client_factory))
+
+    if any(k.startswith("ANGEL_") for k in missing):
+        results.append(CheckResult(name="SmartAPI login", status="SKIP", detail="Angel keys missing"))
+        results.append(CheckResult(name=f"{TEST_SYMBOL} 5-min candles", status="SKIP", detail="no login"))
+        return results
+
+    login_result, gateway = check_login(settings, gateway_factory)
+    results.append(login_result)
+    if gateway is None:
+        results.append(CheckResult(name=f"{TEST_SYMBOL} 5-min candles", status="SKIP", detail="login failed"))
+        return results
+    try:
+        results.append(check_candles(gateway, settings=settings, **candle_kwargs))
+    finally:
+        try:
+            gateway.logout(settings.angel_client_code)
+        except Exception:
+            pass  # logout failure doesn't matter for the check
+    return results
+
+
+def format_table(results: list[CheckResult]) -> str:
+    width = max(len(r.name) for r in results)
+    lines = [f"{'CHECK'.ljust(width)}  RESULT  DETAIL", f"{'-' * width}  ------  ------"]
+    lines += [f"{r.name.ljust(width)}  {r.status.ljust(6)}  {r.detail}" for r in results]
+    return "\n".join(lines)
