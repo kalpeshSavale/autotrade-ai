@@ -66,6 +66,8 @@ class Signal(BaseModel):
 
 
 class PaperOrder(BaseModel):
+    """One simulated order (an entry or an exit). Never sent to the broker."""
+
     paper_order_id: str = Field(default_factory=lambda: new_id("PAPER"))
     symbol: str
     side: Side
@@ -74,19 +76,38 @@ class PaperOrder(BaseModel):
     limit_price: float | None = None
     status: Literal["OPEN", "FILLED", "CANCELLED", "REJECTED"] = "OPEN"
     signal_id: str | None = None
+    purpose: Literal["ENTRY", "EXIT"] | None = None
+    reason: str = ""  # e.g. "signal", "STOP_LOSS", "TARGET", "SQUARE_OFF"
+    reference_price: float | None = None  # market price before slippage
+    fill_price: float | None = None  # price after slippage
+    filled_at: UtcDatetime | None = None
+    charges: float = 0.0
     created_at: UtcDatetime = Field(default_factory=_now)
     updated_at: UtcDatetime = Field(default_factory=_now)
     mode: Literal["paper"] = "paper"
 
 
 class PaperTrade(BaseModel):
+    """One COMPLETED simulated round trip: entry, exit and the money result."""
+
     trade_id: str = Field(default_factory=lambda: new_id("TRADE"))
-    paper_order_id: str
     symbol: str
-    side: Side
+    direction: Literal["LONG", "SHORT"]
     quantity: int = Field(gt=0)
-    price: float = Field(gt=0)
-    executed_at: UtcDatetime = Field(default_factory=_now)
+    entry_order_id: str
+    exit_order_id: str
+    signal_id: str | None = None
+    entry_time: UtcDatetime
+    entry_price: float = Field(gt=0)
+    exit_time: UtcDatetime
+    exit_price: float = Field(gt=0)
+    exit_reason: str
+    stop_loss: float
+    target: float
+    gross_pnl: float
+    charges: float = Field(ge=0)
+    charges_breakdown: dict[str, float] = Field(default_factory=dict)
+    net_pnl: float
     mode: Literal["paper"] = "paper"
 
 
@@ -94,7 +115,11 @@ class Position(BaseModel):
     symbol: str
     quantity: int = 0  # positive = long, negative = short
     avg_price: float = 0.0
-    realized_pnl: float = 0.0
+    stop_loss: float | None = None
+    target: float | None = None
+    last_price: float | None = None
+    signal_id: str | None = None
+    realized_pnl: float = 0.0  # net of charges, once closed
     status: Literal["OPEN", "CLOSED"] = "OPEN"
     opened_at: UtcDatetime = Field(default_factory=_now)
     updated_at: UtcDatetime = Field(default_factory=_now)

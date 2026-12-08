@@ -28,9 +28,12 @@ autotrade_ai/
 │   │   ├── base.py            Strategy interface (returns Signal objects)
 │   │   └── ema_vwap_rsi.py    EMA 9/21 cross + VWAP + RSI + volume (short off by default)
 │   ├── risk/                  Position sizing, stop-loss, daily loss limits
-│   ├── execution/             Order execution
+│   │   └── risk_manager.py    1% risk sizing, no leverage, limits, time windows, kill switches
+│   ├── execution/             Order execution (paper only)
 │   │   ├── factory.py         Always returns the paper executor; anything else raises
-│   │   └── paper.py           Simulated (paper) executor
+│   │   ├── paper_executor.py  Simulated fills at the NEXT candle/tick, exits, P&L, MongoDB records
+│   │   ├── fills.py           Slippage and stop-loss/target hit rules (stop-loss wins ties)
+│   │   └── costs.py           Angel One intraday charges (brokerage, STT, exchange, SEBI, stamp, GST)
 │   ├── engine/                Main loop that ties data → strategy → risk → execution
 │   ├── db/                    MongoDB access (timestamps stored in UTC)
 │   │   ├── mongo.py           Client (pool + timeouts), collection names, indexes
@@ -73,6 +76,14 @@ python scripts\refresh_nifty50.py   # when NSE changes the index (twice a year)
 4. **Route guard** – the SmartAPI SDK's internal `_request` is wrapped so any order/GTT/EDIS route is
    refused before it reaches the network, even if someone calls the raw SDK directly.
 5. **Source scan test** – a test reads every project `.py` file and fails if order-placement code appears.
+
+## Manual kill switch
+
+To stop all paper trading immediately, set `kill_switch` to `true` in the MongoDB
+`system_state` collection (document `{"key": "kill_switch", "value": true}`). Open paper
+positions are closed at their latest price and no new trades are taken until you set it
+back to `false`. The daily loss switch (2% of capital by default) turns itself on for the
+rest of the day and resets the next trading day.
 
 Note: the SmartAPI SDK writes its own error logs to a `logs/` folder, and those logs can contain
 session tokens. `logs/` is in `.gitignore`; don't share its contents.

@@ -49,7 +49,8 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict[str, Any]]] = [
     (PAPER_ORDERS, [("paper_order_id", ASCENDING)], {"unique": True, "name": "uniq_order_id"}),
     (PAPER_ORDERS, [("status", ASCENDING), ("created_at", DESCENDING)], {"name": "status_time"}),
     (PAPER_TRADES, [("trade_id", ASCENDING)], {"unique": True, "name": "uniq_trade_id"}),
-    (PAPER_TRADES, [("symbol", ASCENDING), ("executed_at", DESCENDING)], {"name": "symbol_time"}),
+    (PAPER_TRADES, [("symbol", ASCENDING), ("exit_time", DESCENDING)], {"name": "symbol_exit_time"}),
+    (PAPER_TRADES, [("exit_time", DESCENDING)], {"name": "exit_time"}),
     (POSITIONS, [("symbol", ASCENDING)], {"unique": True, "name": "uniq_symbol"}),
     (DAILY_SUMMARY, [("trade_date", ASCENDING)], {"unique": True, "name": "uniq_trade_date"}),
     (AUDIT_LOG, [("timestamp", DESCENDING)], {"name": "time"}),
@@ -83,6 +84,8 @@ def ping(client: Any) -> bool:
 # would wrongly stop us storing 5-min and 15-min candles for the same time.
 OBSOLETE_INDEXES: list[tuple[str, str]] = [
     (CANDLES, "uniq_symbol_timestamp"),
+    # Phase 4: paper_trades now stores round trips keyed by exit_time.
+    (PAPER_TRADES, "symbol_time"),
 ]
 
 

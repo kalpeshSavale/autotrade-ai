@@ -36,17 +36,26 @@ class PaperOrderRepository(Repository[PaperOrder]):
     def find_open(self) -> list[PaperOrder]:
         return self._load_many(self.collection.find({"status": "OPEN"}).sort("created_at", ASCENDING))
 
+    def count_entries_between(self, start: datetime, end: datetime) -> int:
+        """Filled ENTRY orders with start <= filled_at < end (trades opened)."""
+        query = {"purpose": "ENTRY", "status": "FILLED",
+                 "filled_at": {"$gte": ensure_utc(start), "$lt": ensure_utc(end)}}
+        return self.collection.count_documents(query)
+
 
 class PaperTradeRepository(Repository[PaperTrade]):
     collection_name = mongo.PAPER_TRADES
     model = PaperTrade
 
     def find_between(self, start: datetime, end: datetime) -> list[PaperTrade]:
-        query = {"executed_at": {"$gte": ensure_utc(start), "$lte": ensure_utc(end)}}
-        return self._load_many(self.collection.find(query).sort("executed_at", ASCENDING))
+        """Completed trades whose EXIT happened between start and end."""
+        query = {"exit_time": {"$gte": ensure_utc(start), "$lte": ensure_utc(end)}}
+        return self._load_many(self.collection.find(query).sort("exit_time", ASCENDING))
 
     def find_for_order(self, paper_order_id: str) -> list[PaperTrade]:
-        return self._load_many(self.collection.find({"paper_order_id": paper_order_id}))
+        """Trades that used this order as their entry or exit."""
+        query = {"$or": [{"entry_order_id": paper_order_id}, {"exit_order_id": paper_order_id}]}
+        return self._load_many(self.collection.find(query))
 
 
 class PositionRepository(Repository[Position]):

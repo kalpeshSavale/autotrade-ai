@@ -184,14 +184,33 @@ def test_trading_records_are_paper_only() -> None:
     with pytest.raises(ValidationError):
         PaperOrder(symbol="SBIN", side="BUY", quantity=1, mode="live")  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
-        PaperTrade(paper_order_id="x", symbol="SBIN", side="BUY", quantity=1, price=1, mode="live")  # type: ignore[arg-type]
+        PaperTrade(**trade_fields(), mode="live")  # type: ignore[arg-type]
+
+
+def trade_fields() -> dict:
+    return dict(symbol="SBIN", direction="LONG", quantity=5, entry_order_id="PAPER-1",
+                exit_order_id="PAPER-2", entry_time=T0 - timedelta(minutes=30), entry_price=600.5,
+                exit_time=T0, exit_price=604.0, exit_reason="TARGET", stop_loss=596.9,
+                target=607.71, gross_pnl=17.5, charges=3.1, net_pnl=14.4)
 
 
 def test_paper_trades(repos) -> None:
-    trade = repos.paper_trades.insert(PaperTrade(paper_order_id="PAPER-1", symbol="SBIN", side="BUY",
-                                                 quantity=5, price=600.5, executed_at=T0))
+    trade = repos.paper_trades.insert(PaperTrade(**trade_fields()))
     assert repos.paper_trades.find_for_order("PAPER-1") == [trade]
+    assert repos.paper_trades.find_for_order("PAPER-2") == [trade]
     assert repos.paper_trades.find_between(T0 - timedelta(minutes=1), T0) == [trade]
+    assert repos.paper_trades.find_between(T0 + timedelta(seconds=1), T0 + timedelta(hours=1)) == []
+
+
+def test_count_entry_orders_between(repos) -> None:
+    def order(purpose: str, minutes: int, status: str = "FILLED") -> PaperOrder:
+        return PaperOrder(symbol="SBIN", side="BUY", quantity=1, status=status, purpose=purpose,
+                          filled_at=T0 + timedelta(minutes=minutes))
+
+    for o in (order("ENTRY", 0), order("ENTRY", 5), order("EXIT", 10),
+              order("ENTRY", 60 * 24), order("ENTRY", 1, status="REJECTED")):
+        repos.paper_orders.insert(o)
+    assert repos.paper_orders.count_entries_between(T0, T0 + timedelta(hours=6)) == 2
 
 
 # ---------- positions, daily summary ----------
