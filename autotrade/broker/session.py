@@ -1,0 +1,70 @@
+"""Read-only login to Angel One, returning the tokens the live price feed needs.
+
+The tokens are kept as SecretStr, so they show as '**********' if printed.
+Error messages are scrubbed of secret values before they are shown.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable
+
+import pyotp
+from pydantic import SecretStr
+
+from autotrade.broker.readonly_gateway import ReadOnlyGateway
+from autotrade.config import Settings
+from autotrade.setup_check import missing_keys, redact
+
+
+class LoginError(RuntimeError):
+    """Login to Angel One failed (message never contains secrets)."""
+
+
+@dataclass(frozen=True)
+class BrokerSession:
+    gateway: ReadOnlyGateway
+    client_code: str
+    jwt_token: SecretStr  # "Bearer ..." — used by the websocket feed
+    feed_token: SecretStr
+
+    def logout(self) -> None:
+        try:
+            self.gateway.logout(self.client_code)
+        except Exception:
+            pass  # logging out is best-effort
+
+
+def login(
+    settings: Settings,
+    gateway_factory: Callable[[str], ReadOnlyGateway] = lambda key: ReadOnlyGateway(api_key=key),
+    totp_factory: Callable[[str], str] = lambda secret: pyotp.TOTP(secret).now(),
+) -> BrokerSession:
+    """Log in through the read-only gateway. Raises LoginError on any problem."""
+    missing = [k for k in missing_keys(settings) if k.startswith("ANGEL_")]
+    if missing:
+        raise LoginError(f"Missing in .env: {', '.join(missing)}")
+    assert settings.angel_api_key and settings.angel_pin and settings.angel_totp_secret
+    assert settings.angel_client_code
+    try:
+        gateway = gateway_factory(settings.angel_api_key.get_secret_value())
+        response: Any = gateway.login(
+            settings.angel_client_code,
+            settings.angel_pin.get_secret_value(),
+            totp_factory(settings.angel_totp_secret.get_secret_value()),
+        )
+    except Exception as exc:
+        raise LoginError(redact(f"{type(exc).__name__}: {exc}", settings)) from None
+
+    if not isinstance(response, dict) or response.get("status") is not True:
+        message = response.get("message", "") if isinstance(response, dict) else "unexpected response"
+        code = response.get("errorcode", "") if isinstance(response, dict) else ""
+        raise LoginError(redact(f"Login refused: {code} {message}".strip(), settings))
+
+    data = response.get("data") or {}
+    jwt = data.get("jwtToken")
+    feed = gateway.get_feed_token() or data.get("feedToken")
+    if not jwt or not feed:
+        raise LoginError("Login response had no jwtToken/feedToken")
+    return BrokerSession(gateway=gateway, client_code=settings.angel_client_code,
+                         jwt_token=SecretStr(str(jwt)), feed_token=SecretStr(str(feed)))

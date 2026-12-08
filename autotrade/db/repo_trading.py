@@ -36,6 +36,18 @@ class PaperOrderRepository(Repository[PaperOrder]):
     def find_open(self) -> list[PaperOrder]:
         return self._load_many(self.collection.find({"status": "OPEN"}).sort("created_at", ASCENDING))
 
+    def find_entries_between(self, start: datetime, end: datetime) -> list[PaperOrder]:
+        """Filled ENTRY orders with start <= filled_at < end, oldest first."""
+        query = {"purpose": "ENTRY", "status": "FILLED",
+                 "filled_at": {"$gte": ensure_utc(start), "$lt": ensure_utc(end)}}
+        return self._load_many(self.collection.find(query).sort("filled_at", ASCENDING))
+
+    def find_latest_entry(self, symbol: str) -> PaperOrder | None:
+        """The most recent filled ENTRY order for a symbol."""
+        doc = self.collection.find_one({"symbol": symbol, "purpose": "ENTRY", "status": "FILLED"},
+                                       sort=[("filled_at", DESCENDING)])
+        return self._load(doc)
+
     def count_entries_between(self, start: datetime, end: datetime) -> int:
         """Filled ENTRY orders with start <= filled_at < end (trades opened)."""
         query = {"purpose": "ENTRY", "status": "FILLED",

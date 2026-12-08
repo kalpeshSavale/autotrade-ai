@@ -1,0 +1,88 @@
+"""Today's paper trades and total P&L after charges, as a printable table.
+
+Reads only from MongoDB (paper_trades, paper_orders, positions, audit_log).
+"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta
+
+from pydantic import BaseModel
+
+from autotrade.db.models import PaperTrade, Position
+from autotrade.db.repositories import Repositories
+from autotrade.engine.market_hours import ist_clock, ist_datetime
+
+
+class DailyReport(BaseModel):
+    trade_date: date
+    trades: list[PaperTrade]
+    entries: int  # paper positions opened that day
+    still_open: list[Position]  # positions opened that day that are not closed
+    skipped_signals: int
+
+    @property
+    def gross_pnl(self) -> float:
+        return round(sum(t.gross_pnl for t in self.trades), 2)
+
+    @property
+    def charges(self) -> float:
+        return round(sum(t.charges for t in self.trades), 2)
+
+    @property
+    def net_pnl(self) -> float:
+        return round(sum(t.net_pnl for t in self.trades), 2)
+
+    @property
+    def wins(self) -> int:
+        return sum(1 for t in self.trades if t.net_pnl > 0)
+
+
+def build_daily_report(repos: Repositories, day: date) -> DailyReport:
+    start = ist_datetime(day, datetime.min.time())
+    end = start + timedelta(days=1)
+    trades = repos.paper_trades.find_between(start, end - timedelta(microseconds=1))
+    still_open = [p for p in repos.positions.find_open() if start <= p.opened_at < end]
+    skipped = repos.audit_log.count({"event": "engine.skipped",
+                                     "timestamp": {"$gte": start, "$lt": end}})
+    return DailyReport(
+        trade_date=day, trades=trades,
+        entries=repos.paper_orders.count_entries_between(start, end),
+        still_open=still_open, skipped_signals=skipped,
+    )
+
+
+def _money(value: float, signed: bool = True) -> str:
+    return f"{value:+,.2f}" if signed else f"{value:,.2f}"
+
+
+def format_daily_report(report: DailyReport) -> str:
+    title = f"PAPER TRADING REPORT — {report.trade_date:%A %d %b %Y} (times in IST)"
+    lines = [title, "=" * len(title)]
+    if not report.trades:
+        lines.append("No paper trades were closed on this day.")
+    else:
+        header = (f"{'#':>2}  {'SYMBOL':<11}{'SIDE':<6}{'QTY':>5}  {'ENTRY':>5} {'PRICE':>9}  "
+                  f"{'EXIT':>5} {'PRICE':>9}  {'REASON':<19}{'GROSS':>10}{'CHARGES':>9}{'NET':>10}")
+        lines += [header, "-" * len(header)]
+        for n, t in enumerate(report.trades, start=1):
+            lines.append(
+                f"{n:>2}  {t.symbol:<11}{t.direction:<6}{t.quantity:>5}  "
+                f"{ist_clock(t.entry_time):>5} {t.entry_price:>9.2f}  "
+                f"{ist_clock(t.exit_time):>5} {t.exit_price:>9.2f}  {t.exit_reason:<19}"
+                f"{_money(t.gross_pnl):>10}{_money(t.charges, False):>9}{_money(t.net_pnl):>10}")
+        lines.append("-" * len(header))
+    count = len(report.trades)
+    lines += [
+        "",
+        f"Closed trades : {count}  (winners {report.wins}, losers {count - report.wins})",
+        f"Entries opened: {report.entries}",
+        f"Skipped trades: {report.skipped_signals} (see the console log / audit_log for reasons)",
+        f"Gross P&L     : Rs {_money(report.gross_pnl)}",
+        f"Charges       : Rs {_money(report.charges, False)}",
+        f"NET P&L       : Rs {_money(report.net_pnl)}  (after all charges)",
+    ]
+    if report.still_open:
+        names = ", ".join(p.symbol for p in report.still_open)
+        lines.append(f"STILL OPEN    : {names} — start the paper trader to manage/close them.")
+    return "\n".join(lines)

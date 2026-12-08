@@ -17,12 +17,18 @@ EXITS
 Every fill is saved to MongoDB with mode="paper": paper_orders (each entry and
 exit order), paper_trades (each finished round trip with gross P&L, charges and
 net P&L) and positions (current state per symbol).
+
+LISTENER
+  An optional `listener(kind, data)` function is told about every "entry",
+  "exit" and "skipped" event, so the trading engine can print clear console
+  lines. The listener never changes what the executor does.
 """
 
 from __future__ import annotations
 
 import logging
 from datetime import date, datetime, time, timedelta
+from typing import Any, Callable
 
 from pydantic import BaseModel
 
@@ -37,6 +43,9 @@ from autotrade.risk.risk_manager import AccountSnapshot, RiskManager
 from autotrade.timeutils import IST, UTC, ensure_utc, ist_today
 
 logger = logging.getLogger(__name__)
+
+# listener(kind, data): kind is "entry", "exit" or "skipped".
+ExecutionListener = Callable[[str, dict[str, Any]], None]
 
 
 class PendingEntry(BaseModel):
@@ -71,6 +80,7 @@ class PaperExecutor:
         repos: Repositories,
         risk_manager: RiskManager | None = None,
         interval_minutes: int = 5,
+        listener: ExecutionListener | None = None,
     ) -> None:
         if settings.execution_mode != ALLOWED_EXECUTION_MODE:
             raise LiveTradingDisabledError("PaperExecutor only runs in paper mode.")
@@ -84,6 +94,7 @@ class PaperExecutor:
         self._day: date | None = None
         self.trades_today = 0
         self.realised_pnl_today = 0.0
+        self.listener = listener
 
     # ------------------------------------------------------------ public API
 
@@ -159,6 +170,31 @@ class PaperExecutor:
                 closed.append(self._exit(position, hit.price, hit.reason, now=at))
         return closed
 
+    def mark_price(self, symbol: str, price: float) -> None:
+        """Remember the latest market price of an open position (no database call)."""
+        self._mark(symbol, price)
+
+    def check_global_exits(self, now: datetime, include_square_off: bool = True) -> list[PaperTrade]:
+        """Kill switch (or square-off time, if include_square_off): close everything.
+        Returns trades closed."""
+        self._roll_day(now)
+        return self._enforce_global_exits(ensure_utc(now), include_square_off=include_square_off)
+
+    def start_day(self, now: datetime) -> None:
+        """Reload today's trade count and booked P&L from MongoDB (used after a restart)."""
+        self._day = None
+        self._roll_day(ensure_utc(now))
+
+    def restore_position(self, position: OpenPaperPosition) -> None:
+        """Put back an open position that was rebuilt from MongoDB after a restart."""
+        if position.symbol in self._open:
+            raise ValueError(f"{position.symbol} already has an open paper position")
+        self._open[position.symbol] = position
+
+    def close_position(self, symbol: str, price: float, reason: str, at: datetime) -> PaperTrade:
+        """Close one open position at `price` (market price, before slippage)."""
+        return self._exit(self._open[symbol], price, reason, ensure_utc(at))
+
     def square_off_all(self, now: datetime, reason: str = "SQUARE_OFF") -> list[PaperTrade]:
         """Close every open position at its latest known price; drop pending entries."""
         if self._pending:
@@ -167,6 +203,10 @@ class PaperExecutor:
         return [self._exit(p, p.last_price, reason, now) for p in list(self._open.values())]
 
     # ------------------------------------------------------------ internals
+
+    def _notify(self, kind: str, **data: Any) -> None:
+        if self.listener is not None:
+            self.listener(kind, data)
 
     def _mark(self, symbol: str, price: float) -> None:
         if symbol in self._open:
@@ -196,12 +236,14 @@ class PaperExecutor:
         signal = pending.signal
         if ist_today(signal.timestamp) != ist_today(now):
             logger.info("Signal %s for %s expired overnight", signal.signal_id, signal.symbol)
+            self._notify("skipped", signal=signal, reason="signal expired overnight", at=now)
             return
         direction: Direction = signal.side
         action = entry_action(direction)
         fill = apply_slippage(reference_price, action, self.settings.paper_slippage_pct)
         decision = self.risk.check_entry(signal.symbol, direction, fill, now, self.account_snapshot())
         if not decision.approved or decision.size is None:
+            self._notify("skipped", signal=signal, reason=decision.reason, at=now)
             return
         size = decision.size
 
@@ -225,11 +267,13 @@ class PaperExecutor:
             quantity=size.quantity if direction == "LONG" else -size.quantity,
             avg_price=fill, stop_loss=size.stop_loss, target=size.target,
             last_price=reference_price, signal_id=signal.signal_id, status="OPEN", opened_at=now,
+            entry_order_id=order.paper_order_id,
         ))
         self.repos.audit_log.log("paper_entry", symbol=signal.symbol, direction=direction,
                                  quantity=size.quantity, price=fill, signal_id=signal.signal_id)
         logger.info("PAPER %s %s x%d @ %.2f (SL %.2f, target %.2f)", direction, signal.symbol,
                     size.quantity, fill, size.stop_loss, size.target)
+        self._notify("entry", position=position, signal=signal)
 
     def _exit(self, pos: OpenPaperPosition, reference_price: float, reason: str,
               now: datetime) -> PaperTrade:
@@ -262,9 +306,11 @@ class PaperExecutor:
             symbol=pos.symbol, quantity=0, avg_price=pos.entry_price, stop_loss=pos.stop_loss,
             target=pos.target, last_price=reference_price, signal_id=pos.signal_id,
             realized_pnl=net, status="CLOSED", opened_at=pos.entry_time,
+            entry_order_id=pos.entry_order_id,
         ))
         self.repos.audit_log.log("paper_exit", symbol=pos.symbol, reason=reason, price=fill,
                                  gross_pnl=gross, charges=charges_total, net_pnl=net)
         logger.info("PAPER EXIT %s %s @ %.2f: gross %.2f, charges %.2f, net %.2f",
                     pos.symbol, reason, fill, gross, charges_total, net)
+        self._notify("exit", trade=trade)
         return trade

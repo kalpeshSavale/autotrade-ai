@@ -1,0 +1,144 @@
+"""Live prices from Angel One's SmartWebSocketV2 (market data ONLY).
+
+This websocket can only stream prices; it has no way to place orders.
+(Angel One's separate order-update websocket is not used anywhere.)
+
+How it works:
+* start() opens the websocket in a background thread and subscribes to all
+  tokens in QUOTE mode (price + day volume).
+* Every message is put on a queue; the main loop calls drain() to take them.
+* The SDK's own reconnect logic is switched off (max_retry_attempt=0) because
+  it sleeps inside the network thread. Instead the main loop sees
+  `alive == False` and calls reconnect(), with growing waits between tries.
+"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import threading
+from functools import partial
+from typing import Any, Callable
+
+from SmartApi.smartWebSocketV2 import SmartWebSocketV2
+
+from autotrade.broker.session import BrokerSession
+
+logger = logging.getLogger(__name__)
+
+QUOTE_MODE = 2  # SmartWebSocketV2.QUOTE
+NSE_CM = 1  # SmartWebSocketV2.NSE_CM (NSE cash market)
+CORRELATION_ID = "autotrade1"  # max 10 characters, echoed back in error replies
+MAX_QUEUE = 200_000
+
+
+class MarketFeed:
+    def __init__(
+        self,
+        session: BrokerSession,
+        api_key: str,
+        tokens: list[str],
+        ws_factory: Callable[..., Any] = SmartWebSocketV2,
+    ) -> None:
+        if not tokens:
+            raise ValueError("No tokens to subscribe to")
+        self._session = session
+        self._api_key = api_key
+        self.tokens = list(tokens)
+        self._ws_factory = ws_factory
+        self._queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=MAX_QUEUE)
+        self._ws: Any = None
+        self._thread: threading.Thread | None = None
+        self.connected = False
+        self.connects = 0
+        self.dropped = 0
+        self.last_error: str = ""
+
+    # ------------------------------------------------------------ control
+
+    def start(self) -> None:
+        ws = self._ws_factory(
+            self._session.jwt_token.get_secret_value(), self._api_key,
+            self._session.client_code, self._session.feed_token.get_secret_value(),
+            max_retry_attempt=0,
+        )
+        ws.input_request_dict = {}  # the SDK shares this dict between instances; give each its own
+        # Each callback knows which websocket it belongs to, so a late message
+        # from an old (replaced) connection can't confuse the new one.
+        ws.on_open = partial(self._on_open, ws)
+        ws.on_data = self._on_data
+        ws.on_error = partial(self._on_error, ws)
+        ws.on_close = partial(self._on_close, ws)
+        self._ws = ws
+        self.connects += 1
+        self._thread = threading.Thread(target=self._run, args=(ws,), name="market-feed", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.connected = False
+        ws, self._ws = self._ws, None
+        if ws is not None:
+            try:
+                ws.close_connection()
+            except Exception as exc:
+                logger.debug("close_connection failed: %s", exc)
+
+    def reconnect(self) -> None:
+        self.stop()
+        self.start()
+
+    @property
+    def alive(self) -> bool:
+        return self.connected and self._thread is not None and self._thread.is_alive()
+
+    def drain(self, timeout: float = 0.5, limit: int = 20_000) -> list[dict[str, Any]]:
+        """Wait up to `timeout` seconds for the first message, then take what's queued."""
+        try:
+            items = [self._queue.get(timeout=timeout)]
+        except queue.Empty:
+            return []
+        while len(items) < limit:
+            try:
+                items.append(self._queue.get_nowait())
+            except queue.Empty:
+                break
+        return items
+
+    # ------------------------------------------------------------ SDK callbacks (network thread)
+
+    def _run(self, ws: Any) -> None:
+        try:
+            ws.connect()  # blocks until the connection closes
+        except Exception as exc:
+            self.last_error = f"{type(exc).__name__}: {exc}"[:200]
+            logger.warning("Market feed stopped: %s", self.last_error)
+        finally:
+            if ws is self._ws:
+                self.connected = False
+
+    def _on_open(self, ws: Any, *_args: Any) -> None:
+        if ws is not self._ws:
+            return
+        self.connected = True
+        self.last_error = ""
+        ws.subscribe(CORRELATION_ID, QUOTE_MODE, [{"exchangeType": NSE_CM, "tokens": self.tokens}])
+        logger.info("Market feed connected, subscribed to %d tokens", len(self.tokens))
+
+    def _on_data(self, wsapp: Any, message: Any) -> None:
+        try:
+            self._queue.put_nowait(message)
+        except queue.Full:
+            self.dropped += 1
+
+    def _on_error(self, ws: Any, *args: Any) -> None:
+        if ws is not self._ws:
+            return
+        self.connected = False
+        self.last_error = " ".join(str(a) for a in args)[:200]
+        logger.warning("Market feed error: %s", self.last_error)
+
+    def _on_close(self, ws: Any, *_args: Any) -> None:
+        if ws is not self._ws:
+            return
+        self.connected = False
+        logger.info("Market feed closed")

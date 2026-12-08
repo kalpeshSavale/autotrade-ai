@@ -1,0 +1,115 @@
+"""Console lines for the paper trader, each one also saved to MongoDB.
+
+Every line is printed AND written to the audit_log collection with an event
+name starting with "engine." (for example "engine.signal"), together with the
+exact text that was printed. So MongoDB holds the same story you saw on screen.
+
+During a candle batch, lines are held back and printed right after the batch
+header ("10:35 — 50 candles, 1 signal"), so the console reads top to bottom.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import datetime
+from typing import Any, Callable
+
+from autotrade.db.models import PaperTrade, Signal
+from autotrade.db.repo_system import AuditLogRepository
+from autotrade.engine.market_hours import ist_clock
+from autotrade.execution.paper_executor import OpenPaperPosition
+
+logger = logging.getLogger(__name__)
+
+INDENT = " " * 8
+
+
+def rupees(value: float, signed: bool = False) -> str:
+    """1234.5 -> 'Rs 1,234.50'; signed=True -> 'Rs +1,234.50' / 'Rs -12.00'."""
+    sign = ("+" if value >= 0 else "-") if signed else ("-" if value < 0 else "")
+    return f"Rs {sign}{abs(value):,.2f}"
+
+
+def plural(count: int, word: str, many: str | None = None) -> str:
+    """plural(1, "signal") -> "1 signal"; plural(2, "entry", "entries") -> "2 entries"."""
+    return f"{count} {word if count == 1 else (many or word + 's')}"
+
+
+class EventReporter:
+    def __init__(
+        self,
+        audit_log: AuditLogRepository | None,
+        print_fn: Callable[[str], None] = print,
+    ) -> None:
+        self.audit_log = audit_log
+        self.print_fn = print_fn
+        self._buffer: list[str] | None = None
+
+    # ------------------------------------------------------------ core
+
+    def emit(self, kind: str, line: str, **details: Any) -> str:
+        """Show `line` (now, or after the batch header) and save it to MongoDB."""
+        if self._buffer is not None:
+            self._buffer.append(line)
+        else:
+            self.print_fn(line)
+        logger.info(line)
+        if self.audit_log is not None:
+            try:
+                self.audit_log.log(f"engine.{kind}", message=line, **details)
+            except Exception as exc:  # never let a logging problem stop trading
+                logger.warning("Could not save console line to MongoDB: %s", exc)
+        return line
+
+    def begin_batch(self) -> None:
+        self._buffer = []
+
+    def end_batch(self, end: datetime, candles: int, signals: int, extra: str = "",
+                  **details: Any) -> None:
+        held, self._buffer = self._buffer or [], None
+        header = f"{ist_clock(end)} — {plural(candles, 'candle')}, {plural(signals, 'signal')}{extra}"
+        self.emit("candle_batch", header, candle_end=end, candles=candles, signals=signals, **details)
+        for line in held:
+            self.print_fn(line)
+
+    # ------------------------------------------------------------ events
+
+    def info(self, text: str, **details: Any) -> str:
+        return self.emit("info", text, **details)
+
+    def warning(self, text: str, **details: Any) -> str:
+        return self.emit("warning", f"WARNING: {text}", **details)
+
+    def signal(self, signal: Signal) -> str:
+        line = (f"{ist_clock(signal.timestamp)}   SIGNAL   {signal.side} {signal.symbol} "
+                f"@ {signal.price:.2f} — {signal.reason}")
+        return self.emit("signal", line, symbol=signal.symbol, side=signal.side,
+                         signal_id=signal.signal_id, price=signal.price)
+
+    def skipped(self, signal: Signal, reason: str, at: datetime) -> str:
+        line = f"{ist_clock(at)}   SKIPPED  {signal.side} {signal.symbol} — {reason}"
+        return self.emit("skipped", line, symbol=signal.symbol, side=signal.side,
+                         signal_id=signal.signal_id, reason=reason)
+
+    def entry(self, position: OpenPaperPosition) -> str:
+        line = (f"{ist_clock(position.entry_time)}   ENTRY    PAPER {position.direction} "
+                f"{position.symbol} x{position.quantity} @ {position.entry_price:.2f} "
+                f"(stop-loss {position.stop_loss:.2f}, target {position.target:.2f})")
+        return self.emit("entry", line, symbol=position.symbol, direction=position.direction,
+                         quantity=position.quantity, price=position.entry_price,
+                         stop_loss=position.stop_loss, target=position.target,
+                         entry_order_id=position.entry_order_id)
+
+    def exit(self, trade: PaperTrade) -> str:
+        line = (f"{ist_clock(trade.exit_time)}   EXIT     PAPER {trade.symbol} {trade.exit_reason} "
+                f"@ {trade.exit_price:.2f} — gross {rupees(trade.gross_pnl, True)}, "
+                f"charges {rupees(trade.charges)}, net {rupees(trade.net_pnl, True)}")
+        return self.emit("exit", line, symbol=trade.symbol, trade_id=trade.trade_id,
+                         reason=trade.exit_reason, price=trade.exit_price,
+                         gross_pnl=trade.gross_pnl, charges=trade.charges, net_pnl=trade.net_pnl)
+
+    def pnl(self, net_today: float, closed_today: int, entries_today: int) -> str:
+        line = (f"{INDENT}P&L today: {rupees(net_today, True)} after charges "
+                f"({plural(closed_today, 'closed trade')}, {plural(entries_today, 'entry', 'entries')})")
+        return self.emit("pnl", line, net_pnl=round(net_today, 2), closed_trades=closed_today,
+                         entries=entries_today)

@@ -119,6 +119,7 @@ class Position(BaseModel):
     target: float | None = None
     last_price: float | None = None
     signal_id: str | None = None
+    entry_order_id: str | None = None  # the paper ENTRY order (used after a restart)
     realized_pnl: float = 0.0  # net of charges, once closed
     status: Literal["OPEN", "CLOSED"] = "OPEN"
     opened_at: UtcDatetime = Field(default_factory=_now)

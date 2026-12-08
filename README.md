@@ -18,10 +18,14 @@ autotrade_ai/
 │   ├── broker/                Angel One access
 │   │   ├── readonly_gateway.py  The ONLY way to talk to SmartAPI (read-only allowlist + route guard)
 │   │   ├── instruments.py     Scrip master download (cached daily) → NSE symbol-to-token map
-│   │   └── rate_limiter.py    Max N requests per second
+│   │   ├── rate_limiter.py    Max N requests per second
+│   │   ├── session.py         Read-only login → tokens for the live price feed
+│   │   └── market_feed.py     SmartWebSocketV2 live prices (QUOTE mode), queue + reconnect
 │   ├── data/                  Fetching and caching candles / quotes
 │   │   ├── candles.py         5-minute candle download (rate limit, retries) → UTC DataFrame
-│   │   └── nifty50.py         Load/refresh the NIFTY 50 list
+│   │   ├── nifty50.py         Load/refresh the NIFTY 50 list
+│   │   ├── warmup.py          Last 3 trading days of candles for indicator warm-up
+│   │   └── candle_aggregator.py  Live ticks (paise, cumulative volume) → 5-minute candles
 │   ├── indicators/            Technical indicators (EMA, RSI, VWAP, ...)
 │   │   └── technicals.py      EMA, RSI (Wilder), VWAP (daily IST reset), volume average
 │   ├── strategy/              Trading rules that produce buy/sell signals
@@ -35,6 +39,14 @@ autotrade_ai/
 │   │   ├── fills.py           Slippage and stop-loss/target hit rules (stop-loss wins ties)
 │   │   └── costs.py           Angel One intraday charges (brokerage, STT, exchange, SEBI, stamp, GST)
 │   ├── engine/                Main loop that ties data → strategy → risk → execution
+│   │   ├── trading_engine.py  On each closed candle: exits → signals → paper entries; 15:15 square-off
+│   │   ├── state_recovery.py  Restart safety: reload today's positions/P&L, close old-day leftovers
+│   │   ├── live_session.py    Live loop: ticks, candle close, feed reconnect, 30 s heartbeat, 15:30 stop
+│   │   ├── catch_up.py        Warm-up, partial/missing candle repair, LTP refresh after restart
+│   │   ├── reporter.py        Console lines, each also saved to MongoDB (audit_log "engine.*")
+│   │   └── market_hours.py    09:15-15:30 IST helpers
+│   ├── reports/
+│   │   └── daily_report.py    A day's paper trades and P&L after charges
 │   ├── db/                    MongoDB access (timestamps stored in UTC)
 │   │   ├── mongo.py           Client (pool + timeouts), collection names, indexes
 │   │   ├── models.py          Pydantic models for every collection
@@ -45,7 +57,9 @@ autotrade_ai/
 ├── dashboard/                 Streamlit app (times shown in Asia/Kolkata)
 ├── scripts/                   Helper scripts you run by hand
 │   ├── check_setup.py         PASS/FAIL table: .env keys, MongoDB, login, RELIANCE candles
-│   └── refresh_nifty50.py     Update config/nifty50.csv from NSE's official list
+│   ├── refresh_nifty50.py     Update config/nifty50.csv from NSE's official list
+│   ├── run_paper_trader.py    LIVE PAPER trader for the market day (no real orders)
+│   └── daily_report.py        Print a day's paper trades and total P&L after charges
 ├── config/                    Non-secret configuration files
 │   └── nifty50.csv            Current NIFTY 50 symbols
 ├── data_cache/                Downloaded files (scrip master), not committed
@@ -67,6 +81,40 @@ pytest
 python scripts\check_setup.py       # verify .env, MongoDB and Angel One login
 python scripts\refresh_nifty50.py   # when NSE changes the index (twice a year)
 ```
+
+## Running the live paper trader (market day)
+
+Start it any time before 09:15 IST (it waits for the open), or mid-day (it carries on
+from MongoDB). Nothing is ever sent to the exchange: orders are simulated.
+
+```powershell
+cd D:\Projects\autotrade_ai
+.\.venv\Scripts\Activate.ps1
+python scripts\check_setup.py        # all PASS?
+python scripts\run_paper_trader.py   # leave this window open; Ctrl+C stops it cleanly
+```
+
+What you see: one line per 5-minute batch (`10:35 — 50 candles, 1 signal`) plus a line for
+every SIGNAL, SKIPPED trade (with the reason), paper ENTRY, paper EXIT and the running
+P&L. All paper positions are squared off at 15:15 and the program stops at 15:30.
+Every console line is also stored in MongoDB (`audit_log`, events starting with `engine.`),
+and a heartbeat is written every 30 seconds to `system_state` key `paper_trader_heartbeat`.
+A full log is in `logs\paper_trader_<date>.log`.
+
+After the session (or any time):
+
+```powershell
+python scripts\daily_report.py                    # today
+python scripts\daily_report.py --date 2026-12-10  # another day
+```
+
+**Restarting:** if the program stops mid-day (crash, Ctrl+C, PC restart), just start it
+again. Today's open paper positions, trade count and booked P&L are reloaded from MongoDB.
+A position left open from a previous day is never carried over: it is closed at its last
+known price (reason `STALE_PREVIOUS_DAY`) and counted on that earlier day.
+
+Keep the Windows clock synced (Settings → Time & language → Sync now): candles close by
+the PC clock.
 
 ## Safety design
 
