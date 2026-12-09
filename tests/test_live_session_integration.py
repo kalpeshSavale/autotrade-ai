@@ -104,7 +104,10 @@ def settings() -> Settings:
     return Settings(_env_file=None, paper_slippage_pct=0.0)
 
 
-def test_full_day_with_mid_day_restart_and_square_off(repos, settings) -> None:
+def test_full_day_with_mid_day_restart_and_square_off(repos, settings, monkeypatch) -> None:
+    # Audit events (e.g. "signal skipped") are stamped with the real clock. Pin it to the
+    # simulated DAY, otherwise the report's skipped count only matches when run on DAY.
+    monkeypatch.setattr("autotrade.db.models.utc_now", lambda: ist(12, 0))
     rates = ChargeRates.from_settings(settings)
 
     # ---------------- morning session: start 09:10, crash at 12:02:30 ----------------
