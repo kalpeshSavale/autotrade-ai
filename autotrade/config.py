@@ -146,7 +146,8 @@ class Settings(BaseSettings):
     options_underlying: str = "NIFTY"
     # Options charges per executed order. UNVERIFIED until options_charges_verified=true.
     options_brokerage_per_order: float = Field(default=20.0, ge=0)  # flat Rs per order
-    options_stt_sell_pct: float = Field(default=0.1, ge=0)  # % of premium, sell side
+    # STT on options premium, sell side: 0.15% from 1 April 2026 (Budget 2026; was 0.1%).
+    options_stt_sell_pct: float = Field(default=0.15, ge=0)  # % of premium, sell side
     options_exchange_txn_pct: float = Field(default=0.03503, ge=0)  # % of premium, both sides
     options_sebi_fee_per_crore: float = Field(default=10.0, ge=0)
     options_stamp_duty_buy_pct: float = Field(default=0.003, ge=0)  # % of premium, buy side

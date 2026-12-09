@@ -58,3 +58,22 @@ def test_blank_values_fall_back_to_defaults(monkeypatch: pytest.MonkeyPatch) -> 
     settings = Settings(_env_file=None)
     assert settings.mongodb_db == "autotrade"
     assert settings.log_level == "INFO"
+
+
+def test_options_stt_default_is_budget_2026_rate() -> None:
+    # STT on options premium (sell side) is 0.15% from 1 April 2026 (was 0.1%).
+    assert Settings(_env_file=None).options_stt_sell_pct == 0.15
+
+
+def test_env_example_lists_every_setting_and_no_secret_values() -> None:
+    import re
+    from pathlib import Path
+
+    example = Path(__file__).resolve().parent.parent / ".env.example"
+    values = dict(re.findall(r"^([A-Z_]+)=(.*)$", example.read_text(encoding="utf-8"), re.M))
+    expected = {name.upper() for name in Settings.model_fields} - {"PAPER_CAPITAL"} | {"CAPITAL"}
+    assert sorted(expected - set(values)) == []
+    assert sorted(set(values) - expected) == []
+    for secret in ("ANGEL_API_KEY", "ANGEL_CLIENT_CODE", "ANGEL_PIN", "ANGEL_TOTP_SECRET",
+                   "MONGODB_URI", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+        assert values[secret].strip() == "", f"{secret} must have no value in .env.example"
