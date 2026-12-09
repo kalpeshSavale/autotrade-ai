@@ -10,13 +10,19 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from autotrade.db.models import PaperTrade, Position
+from autotrade.db.models import EQUITY_TRACK, OPTIONS_TRACK, PaperTrade, Position
 from autotrade.db.repositories import Repositories
 from autotrade.engine.market_hours import ist_clock, ist_datetime
 
 
+TRACK_TITLES = {EQUITY_TRACK: "EQUITY (Track A)", OPTIONS_TRACK: "NIFTY OPTIONS (Track C)"}
+# Console-line events are saved as "<prefix>.skipped" in audit_log.
+SKIPPED_EVENT = {EQUITY_TRACK: "engine.skipped", OPTIONS_TRACK: "options.skipped"}
+
+
 class DailyReport(BaseModel):
     trade_date: date
+    track: str = EQUITY_TRACK
     trades: list[PaperTrade]
     entries: int  # paper positions opened that day
     still_open: list[Position]  # positions opened that day that are not closed
@@ -39,18 +45,24 @@ class DailyReport(BaseModel):
         return sum(1 for t in self.trades if t.net_pnl > 0)
 
 
-def build_daily_report(repos: Repositories, day: date) -> DailyReport:
+def build_daily_report(repos: Repositories, day: date, track: str = EQUITY_TRACK) -> DailyReport:
     start = ist_datetime(day, datetime.min.time())
     end = start + timedelta(days=1)
-    trades = repos.paper_trades.find_between(start, end - timedelta(microseconds=1))
-    still_open = [p for p in repos.positions.find_open() if start <= p.opened_at < end]
-    skipped = repos.audit_log.count({"event": "engine.skipped",
+    trades = repos.paper_trades.find_between(start, end - timedelta(microseconds=1), track=track)
+    still_open = [p for p in repos.positions.find_open(track=track) if start <= p.opened_at < end]
+    skipped = repos.audit_log.count({"event": SKIPPED_EVENT[track],
                                      "timestamp": {"$gte": start, "$lt": end}})
     return DailyReport(
-        trade_date=day, trades=trades,
-        entries=repos.paper_orders.count_entries_between(start, end),
+        trade_date=day, track=track, trades=trades,
+        entries=repos.paper_orders.count_entries_between(start, end, track=track),
         still_open=still_open, skipped_signals=skipped,
     )
+
+
+def format_all_tracks(repos: Repositories, day: date, include_options: bool = True) -> str:
+    """One report per track, each with its own totals (capital is separate)."""
+    tracks = [EQUITY_TRACK] + ([OPTIONS_TRACK] if include_options else [])
+    return "\n\n".join(format_daily_report(build_daily_report(repos, day, t)) for t in tracks)
 
 
 def _money(value: float, signed: bool = True) -> str:
@@ -59,6 +71,8 @@ def _money(value: float, signed: bool = True) -> str:
 
 def format_daily_report(report: DailyReport) -> str:
     title = f"PAPER TRADING REPORT — {report.trade_date:%A %d %b %Y} (times in IST)"
+    if report.track != EQUITY_TRACK:
+        title = f"PAPER TRADING REPORT — {TRACK_TITLES[report.track]} — {report.trade_date:%d %b %Y}"
     lines = [title, "=" * len(title)]
     if not report.trades:
         lines.append("No paper trades were closed on this day.")

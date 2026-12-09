@@ -31,7 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import logzero  # noqa: E402
 
-from autotrade.broker.instruments import load_nse_equity_map  # noqa: E402
+from autotrade.broker.instruments import build_nse_equity_map, load_scrip_master  # noqa: E402
 from autotrade.broker.market_feed import MarketFeed  # noqa: E402
 from autotrade.broker.session import LoginError, login  # noqa: E402
 from autotrade.config import get_settings  # noqa: E402
@@ -50,8 +50,10 @@ from autotrade.engine.trading_engine import TradingEngine  # noqa: E402
 from autotrade.engine.warmup_retry import WarmupRetrier  # noqa: E402
 from autotrade.execution.factory import create_executor  # noqa: E402
 from autotrade.log_redaction import ConsoleFormatter, install_log_redaction, short_error  # noqa: E402
+from autotrade.options.setup import build_options_track  # noqa: E402
 from autotrade.reports.daily_report import (build_daily_report, format_daily_report,  # noqa: E402
                                             format_memory_summary)
+from autotrade.db.models import OPTIONS_TRACK  # noqa: E402
 from autotrade.settings_summary import format_settings_summary, unknown_env_keys  # noqa: E402
 from autotrade.setup_check import redact  # noqa: E402
 from autotrade.strategy.ema_vwap_rsi import EmaVwapRsiStrategy  # noqa: E402
@@ -82,7 +84,7 @@ def setup_logging() -> Path:
 
 
 def final_report(repos: Repositories | None, guard: DbGuard | None, executor: object,
-                 stop_reason: str) -> None:
+                 stop_reason: str, include_options: bool = False) -> None:
     """Print the end-of-day report. Never raises: if MongoDB can't be read, a
     summary from memory is printed instead (no traceback)."""
     print()
@@ -96,6 +98,9 @@ def final_report(repos: Repositories | None, guard: DbGuard | None, executor: ob
             raise RuntimeError("MongoDB was never connected")
         report = build_daily_report(repos, today)
         print(format_daily_report(report))
+        if include_options:
+            print()
+            print(format_daily_report(build_daily_report(repos, today, OPTIONS_TRACK)))
         if report.still_open:
             print("Open paper positions are saved in MongoDB. If you restart today they are "
                   "picked up again; a leftover from an earlier day is closed automatically.")
@@ -134,7 +139,7 @@ def main() -> int:
         return 0
 
     client = mongo.create_client(settings)
-    session = feed = live = retrier = executor = None
+    session = feed = live = retrier = executor = options = None
     repos: Repositories | None = None
     reporter = EventReporter(None)
     guard = DbGuard(ping=lambda: mongo.ping(client), listener=lambda e, i: reporter.database_event(e, i))
@@ -152,7 +157,8 @@ def main() -> int:
 
         print("Logging in to Angel One (read-only)...")
         session = login(settings)
-        equity_map = load_nse_equity_map()
+        scrip_rows = load_scrip_master()  # cached once per day; shared by both tracks
+        equity_map = build_nse_equity_map(scrip_rows)
         symbols = load_nifty50_symbols()
         instruments = [equity_map[s] for s in symbols if s in equity_map]
         missing = [s for s in symbols if s not in equity_map]
@@ -190,9 +196,19 @@ def main() -> int:
         aggregator = CandleAggregator(started_at=utc_now(), close_grace_seconds=3)
         feed = MarketFeed(session, settings.angel_api_key.get_secret_value(),  # type: ignore[union-attr]
                           [i.token for i in instruments])
+        if settings.options_track_enabled:
+            # OPTIONS PAPER TRACK: same login and websocket. If it fails to start,
+            # only a warning is printed; the equity track runs as normal.
+            try:
+                options = build_options_track(settings, repos, scrip_rows, fetcher, session.gateway,
+                                              feed, utc_now())
+            except Exception as exc:
+                logging.getLogger(__name__).exception("Options track could not start")
+                reporter.warning(f"OPTIONS track could not start ({short_error(exc)}); "
+                                 f"the equity track continues without it.")
         live = LiveSession(engine, aggregator, feed, {i.token: i.symbol for i in instruments},
                            reporter, gap_filler=GapFiller(fetcher, by_symbol, reporter),
-                           warmup_retrier=retrier)
+                           warmup_retrier=retrier, side_tracks=[options] if options else [])
         wait_for_market_open(utc_now, time.sleep, reporter,
                              heartbeat=lambda at: live.write_heartbeat(at, "waiting_for_open"))
         aggregator.started_at = utc_now()
@@ -222,7 +238,8 @@ def main() -> int:
         if session is not None:
             session.logout()
         if repos is not None:
-            final_report(repos, guard, executor, stop_reason)
+            final_report(repos, guard, executor, stop_reason,
+                         include_options=settings.options_track_enabled)
         try:
             client.close()
         except Exception as exc:

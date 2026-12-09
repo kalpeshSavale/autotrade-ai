@@ -55,10 +55,16 @@ class AggregatedCandle(BaseModel):
     ticks: int = 0
 
 
-def parse_quote(message: Any, token_to_symbol: dict[str, str]) -> QuoteTick | None:
+def parse_quote(message: Any, token_to_symbol: dict[str, str],
+                exchange_type: int | None = None) -> QuoteTick | None:
     """Convert one websocket message into a QuoteTick. Returns None for
-    anything we can't use (unknown token, LTP-only packet, missing values)."""
+    anything we can't use (unknown token, LTP-only packet, missing values).
+    `exchange_type`: only accept messages from this exchange segment (1 = NSE
+    cash market). Tokens are only unique WITHIN a segment, so an NFO option
+    could otherwise be mistaken for an equity with the same token number."""
     if not isinstance(message, dict):
+        return None
+    if exchange_type is not None and message.get("exchange_type", exchange_type) != exchange_type:
         return None
     if message.get("subscription_mode") not in QUOTE_MODES:
         return None

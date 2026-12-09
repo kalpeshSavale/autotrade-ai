@@ -31,6 +31,21 @@ def _now() -> datetime:
 
 Side = Literal["BUY", "SELL"]
 
+# Which paper track a record belongs to. Records saved before tracks existed
+# have no "track" field and count as equity.
+EQUITY_TRACK = "equity_a"
+OPTIONS_TRACK = "options_c"
+Track = Literal["equity_a", "options_c"]
+
+
+def track_query(track: str | None) -> dict[str, Any]:
+    """MongoDB filter for one track (None = all tracks)."""
+    if track is None:
+        return {}
+    if track == EQUITY_TRACK:
+        return {"track": {"$ne": OPTIONS_TRACK}}  # also matches old records without the field
+    return {"track": track}
+
 
 def new_id(prefix: str) -> str:
     return f"{prefix}-{uuid4().hex[:16]}"
@@ -63,6 +78,7 @@ class Signal(BaseModel):
     reason: str = Field(min_length=1)  # human-readable explanation
     indicators: dict[str, float] = Field(default_factory=dict)
     created_at: UtcDatetime = Field(default_factory=_now)
+    track: Track = EQUITY_TRACK
 
 
 class PaperOrder(BaseModel):
@@ -85,6 +101,9 @@ class PaperOrder(BaseModel):
     created_at: UtcDatetime = Field(default_factory=_now)
     updated_at: UtcDatetime = Field(default_factory=_now)
     mode: Literal["paper"] = "paper"
+    track: Track = EQUITY_TRACK
+    slippage: float | None = None  # fill price minus planned price, per unit (options track)
+    details: dict[str, Any] = Field(default_factory=dict)  # e.g. option strike/expiry, fill source
 
 
 class PaperTrade(BaseModel):
@@ -109,6 +128,8 @@ class PaperTrade(BaseModel):
     charges_breakdown: dict[str, float] = Field(default_factory=dict)
     net_pnl: float
     mode: Literal["paper"] = "paper"
+    track: Track = EQUITY_TRACK
+    details: dict[str, Any] = Field(default_factory=dict)
 
 
 class Position(BaseModel):
@@ -125,6 +146,8 @@ class Position(BaseModel):
     opened_at: UtcDatetime = Field(default_factory=_now)
     updated_at: UtcDatetime = Field(default_factory=_now)
     mode: Literal["paper"] = "paper"
+    track: Track = EQUITY_TRACK
+    details: dict[str, Any] = Field(default_factory=dict)  # options: token, lot size, entry time...
 
 
 class DailySummary(BaseModel):

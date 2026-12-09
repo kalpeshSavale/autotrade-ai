@@ -7,6 +7,10 @@ How it works:
 * start() opens the websocket in a background thread and subscribes to all
   tokens in QUOTE mode (price + day volume).
 * Every message is put on a queue; the main loop calls drain() to take them.
+* Other parts (the options track) can add extra subscription GROUPS with
+  set_group(): their own mode, exchange segment and tokens. Groups are
+  re-subscribed after every reconnect and can be changed while running
+  (only the difference is subscribed/unsubscribed).
 * The SDK's own reconnect logic is switched off (max_retry_attempt=0) because
   it sleeps inside the network thread. Instead the main loop sees
   `alive == False` and calls reconnect(), with growing waits between tries.
@@ -53,6 +57,8 @@ class MarketFeed:
         self.connects = 0
         self.dropped = 0
         self.last_error: str = ""
+        # name -> (mode, exchange_type, tokens)
+        self.groups: dict[str, tuple[int, int, list[str]]] = {}
 
     # ------------------------------------------------------------ control
 
@@ -90,6 +96,21 @@ class MarketFeed:
         self.stop()
         self.start()
 
+    def set_group(self, name: str, mode: int, exchange_type: int, tokens: list[str]) -> None:
+        """Add or change an extra subscription group (e.g. the options strikes)."""
+        old_mode, old_exchange, old_tokens = self.groups.get(name, (mode, exchange_type, []))
+        new_tokens = sorted(set(tokens))
+        self.groups[name] = (mode, exchange_type, new_tokens)
+        ws = self._ws
+        if ws is None or not self.connected:
+            return  # subscribed in _on_open
+        removed = sorted(set(old_tokens) - set(new_tokens)) if (old_mode, old_exchange) == (mode, exchange_type)             else list(old_tokens)
+        added = sorted(set(new_tokens) - set(old_tokens)) if (old_mode, old_exchange) == (mode, exchange_type)             else new_tokens
+        if removed:
+            ws.unsubscribe(CORRELATION_ID, old_mode, [{"exchangeType": old_exchange, "tokens": removed}])
+        if added:
+            ws.subscribe(CORRELATION_ID, mode, [{"exchangeType": exchange_type, "tokens": added}])
+
     @property
     def alive(self) -> bool:
         return self.connected and self._thread is not None and self._thread.is_alive()
@@ -125,6 +146,14 @@ class MarketFeed:
         self.connected = True
         self.last_error = ""
         ws.subscribe(CORRELATION_ID, QUOTE_MODE, [{"exchangeType": NSE_CM, "tokens": self.tokens}])
+        for name, (mode, exchange_type, tokens) in self.groups.items():
+            if not tokens:
+                continue
+            try:  # a problem with an extra group must never affect the equity subscription
+                ws.subscribe(CORRELATION_ID, mode, [{"exchangeType": exchange_type, "tokens": tokens}])
+                logger.info("Market feed group %s: %d tokens", name, len(tokens))
+            except Exception as exc:
+                logger.warning("Market feed group %s could not subscribe: %s", name, exc)
         logger.info("Market feed connected, subscribed to %d tokens", len(self.tokens))
 
     def _on_data(self, wsapp: Any, message: Any) -> None:

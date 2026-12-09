@@ -41,9 +41,11 @@ class EventReporter:
         self,
         audit_log: AuditLogRepository | None,
         print_fn: Callable[[str], None] = print,
+        event_prefix: str = "engine",
     ) -> None:
         self.audit_log = audit_log
         self.print_fn = print_fn
+        self.event_prefix = event_prefix  # audit_log events: "<prefix>.signal", ...
         self._buffer: list[str] | None = None
 
     # ------------------------------------------------------------ core
@@ -58,7 +60,7 @@ class EventReporter:
         logger.info(line)
         if self.audit_log is not None:
             try:
-                self.audit_log.log(f"engine.{kind}", message=line, **details)
+                self.audit_log.log(f"{self.event_prefix}.{kind}", message=line, **details)
             except Exception as exc:  # never let a logging problem stop trading
                 logger.warning("Could not save console line to MongoDB: %s", exc)
         return line

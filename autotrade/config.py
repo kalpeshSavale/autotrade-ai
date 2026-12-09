@@ -26,6 +26,17 @@ RISK_AND_COST_FIELDS = (
     "history_requests_per_second", "history_requests_per_minute",
 )
 
+# Options paper track (Track C) settings where a blank value means "use the default".
+OPTIONS_FIELDS = (
+    "options_track_enabled", "options_capital", "options_sl_rupees", "options_target_multiple",
+    "options_time_stop_min", "options_daily_max_loss", "options_entry_start_time",
+    "options_entry_end_time", "options_square_off_time", "options_slippage_pct",
+    "options_strikes_each_side", "options_futures_roll_days", "options_underlying",
+    "options_brokerage_per_order", "options_stt_sell_pct", "options_exchange_txn_pct",
+    "options_sebi_fee_per_crore", "options_stamp_duty_buy_pct", "options_gst_pct",
+    "options_charges_verified",
+)
+
 # .env names that are accepted for a setting besides its own name.
 # BUG FIX (first live session): the bot used Rs 1,00,000 because .env said
 # CAPITAL=20000, but the setting was only read from PAPER_CAPITAL. Both work now.
@@ -110,12 +121,39 @@ class Settings(BaseSettings):
     history_requests_per_second: int = Field(default=2, ge=1, le=3)
     history_requests_per_minute: int = Field(default=90, ge=1, le=180)
 
+    # --- OPTIONS PAPER TRACK (Track C). Paper only; BUYS options, never sells/writes them. ---
+    options_track_enabled: bool = False
+    options_capital: float = Field(default=20_000.0, gt=0)  # rupees, separate from equity capital
+    options_sl_rupees: float = Field(default=250.0, gt=0)  # premium stop-loss per lot, rupees
+    options_target_multiple: float = Field(default=2.5, gt=0)  # target = this x the stop
+    options_time_stop_min: int = Field(default=45, ge=1)  # exit after this many minutes
+    options_daily_max_loss: float = Field(default=500.0, gt=0)  # rupees, after charges
+    options_entry_start_time: time = time(9, 30)  # IST
+    options_entry_end_time: time = time(14, 0)  # IST
+    options_square_off_time: time = time(15, 15)  # IST
+    options_slippage_pct: float = Field(default=0.5, ge=0, lt=20)  # used only without bid/ask
+    options_strikes_each_side: int = Field(default=3, ge=1, le=10)  # ATM +/- N strikes subscribed
+    options_futures_roll_days: int = Field(default=2, ge=0, le=10)  # roll futures N trading days early
+    options_underlying: str = "NIFTY"
+    # Options charges per executed order. UNVERIFIED until options_charges_verified=true.
+    options_brokerage_per_order: float = Field(default=20.0, ge=0)  # flat Rs per order
+    options_stt_sell_pct: float = Field(default=0.1, ge=0)  # % of premium, sell side
+    options_exchange_txn_pct: float = Field(default=0.03503, ge=0)  # % of premium, both sides
+    options_sebi_fee_per_crore: float = Field(default=10.0, ge=0)
+    options_stamp_duty_buy_pct: float = Field(default=0.003, ge=0)  # % of premium, buy side
+    options_gst_pct: float = Field(default=18.0, ge=0)
+    options_charges_verified: bool = False
+
     @model_validator(mode="after")
     def _check_time_order(self) -> "Settings":
         if not self.entry_start_time < self.entry_end_time < self.square_off_time:
             raise ValueError(
                 "Times must be in order: ENTRY_START_TIME < ENTRY_END_TIME < SQUARE_OFF_TIME"
             )
+        if not (self.options_entry_start_time < self.options_entry_end_time
+                < self.options_square_off_time):
+            raise ValueError("Options times must be in order: OPTIONS_ENTRY_START_TIME < "
+                             "OPTIONS_ENTRY_END_TIME < OPTIONS_SQUARE_OFF_TIME")
         if self.brokerage_min_per_order > self.brokerage_max_per_order:
             raise ValueError("BROKERAGE_MIN_PER_ORDER must not be more than BROKERAGE_MAX_PER_ORDER")
         return self
@@ -138,7 +176,7 @@ class Settings(BaseSettings):
         "strategy_volume_avg_period", "strategy_rsi_long_min", "strategy_rsi_long_max",
         "strategy_rsi_short_min", "strategy_rsi_short_max", "strategy_volume_multiplier",
         "strategy_warmup_bars", "allow_short",
-        *RISK_AND_COST_FIELDS,
+        *RISK_AND_COST_FIELDS, *OPTIONS_FIELDS,
         mode="before",
     )
     @classmethod

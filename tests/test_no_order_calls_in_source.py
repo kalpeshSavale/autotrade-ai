@@ -107,3 +107,74 @@ def test_scanner_allows_clean_code() -> None:
 def test_blocklist_file_may_list_names_but_not_call_them() -> None:
     assert find_violations("BLOCKED = {'placeOrder'}", allow_text_mentions=True) == []
     assert find_violations("client.placeOrder({})", allow_text_mentions=True)
+
+
+# ---- OPTIONS TRACK order lock, checked in the source code itself ----
+
+OPTIONS_DIR = PROJECT_ROOT / "autotrade" / "options"
+OPTIONS_EXECUTOR = OPTIONS_DIR / "executor.py"
+ALLOWED_OPTION_ORDER_METHODS = {"buy_to_open", "sell_to_close"}
+# Option actions that would open a SHORT option (writing) or close one.
+FORBIDDEN_OPTION_WORDS = ("sell_to_open", "buy_to_close", "write_option", "short_option",
+                          "sell_option", "naked")
+
+
+def options_python_files() -> list[Path]:
+    return sorted(OPTIONS_DIR.rglob("*.py"))
+
+
+def test_options_package_is_scanned() -> None:
+    files = options_python_files()
+    assert OPTIONS_EXECUTOR in files and set(files) <= set(project_python_files())
+
+
+@pytest.mark.parametrize("path", options_python_files(), ids=lambda p: p.name)
+def test_options_code_never_writes_options(path: Path) -> None:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    problems = []
+    for node in ast.walk(tree):
+        names = []
+        if isinstance(node, ast.Attribute):
+            names.append(node.attr)
+        elif isinstance(node, ast.Name):
+            names.append(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.append(node.name)
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            names.append(node.value)
+        for name in names:
+            hits = [w for w in FORBIDDEN_OPTION_WORDS if w in name.lower()]
+            if hits:
+                problems.append(f"line {getattr(node, 'lineno', '?')}: {hits}")
+        # The options track must not reach the broker SDK directly.
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            module = node.module if isinstance(node, ast.ImportFrom) else node.names[0].name
+            if module and module.lower().startswith("smartapi"):
+                problems.append(f"line {node.lineno}: imports the broker SDK ({module})")
+    assert not problems, f"{path.name}:\n" + "\n".join(problems)
+
+
+def test_options_executor_has_only_the_two_order_methods() -> None:
+    tree = ast.parse(OPTIONS_EXECUTOR.read_text(encoding="utf-8"))
+    cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "OptionsPaperExecutor")
+    methods = {n.name: n for n in cls.body if isinstance(n, ast.FunctionDef)}
+    order_like = {name for name in methods if not name.startswith("_")
+                  and any(w in name for w in ("buy", "sell", "order", "write", "short", "place"))}
+    assert order_like == ALLOWED_OPTION_ORDER_METHODS
+    for name in ALLOWED_OPTION_ORDER_METHODS:
+        params = {a.arg for a in methods[name].args.args + methods[name].args.kwonlyargs}
+        assert not params & {"quantity", "qty", "lots", "lot_count"}, f"{name} must not take a quantity"
+
+
+def test_lots_per_trade_is_fixed_at_one() -> None:
+    tree = ast.parse(OPTIONS_EXECUTOR.read_text(encoding="utf-8"))
+    assigns = [n for n in tree.body if isinstance(n, ast.Assign)
+               and any(isinstance(t, ast.Name) and t.id == "LOTS_PER_TRADE" for t in n.targets)]
+    assert len(assigns) == 1 and isinstance(assigns[0].value, ast.Constant) and assigns[0].value.value == 1
+
+
+def test_option_scanner_detects_bad_code(tmp_path) -> None:
+    bad = tmp_path / "bad.py"
+    bad.write_text("def sell_to_open(contract): pass\n", encoding="utf-8")
+    with pytest.raises(AssertionError):
+        test_options_code_never_writes_options(bad)

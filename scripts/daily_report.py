@@ -15,7 +15,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from autotrade.config import get_settings  # noqa: E402
 from autotrade.db import mongo  # noqa: E402
 from autotrade.db.repositories import Repositories  # noqa: E402
-from autotrade.reports.daily_report import build_daily_report, format_daily_report  # noqa: E402
+from autotrade.reports.daily_report import format_all_tracks  # noqa: E402
 from autotrade.timeutils import ist_today  # noqa: E402
 
 
@@ -33,7 +33,8 @@ def main(argv: list[str] | None = None) -> int:
     client = mongo.create_client(settings)
     try:
         repos = Repositories.from_db(mongo.get_database(client, settings))
-        print(format_daily_report(build_daily_report(repos, args.date or ist_today())))
+        # Each track separately, with its own totals (equity first, then options).
+        print(format_all_tracks(repos, args.date or ist_today()))
     finally:
         client.close()
     return 0

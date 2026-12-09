@@ -1,0 +1,479 @@
+"""The options paper track (Track C): NIFTY futures signal -> ATM option, paper only.
+
+How a trade happens:
+  1. NIFTY FUTURES ticks are built into 5-minute candles. When a candle
+     closes, the SAME EMA 9/21 + VWAP + RSI + volume rules as the equity track
+     run on it (plus the mirror SHORT rule, enabled ONLY here).
+  2. LONG signal -> buy the ATM CALL (CE); SHORT signal -> buy the ATM PUT (PE).
+     ATM = the strike nearest to the NIFTY SPOT price at the moment of the fill.
+  3. Entry fills at the first option tick AFTER the signal candle closed:
+     at the best ASK if market depth is available, else LTP + slippage.
+     Planned (LTP) vs actual price and the slippage are recorded.
+  4. Exits, checked on EVERY tick of the held option (first one wins):
+       STOP_LOSS      premium fell by OPTIONS_SL_RUPEES per lot (default Rs 250)
+       TARGET         premium rose by OPTIONS_TARGET_MULTIPLE x the stop (2.5x)
+       TIME_STOP      held for OPTIONS_TIME_STOP_MIN minutes (45)
+       SQUARE_OFF     15:15 IST
+     plus OPPOSITE_CROSS (the futures EMA crosses the other way on a closed
+     candle), KILL_SWITCH (manual, stops both tracks) and DAILY_LOSS.
+     Exits fill at the best BID if available, else LTP - slippage.
+
+Risk: entries only 09:30-14:00 IST; max 1 open position; exactly 1 lot; daily
+max loss (after charges) stops the track for the day; no entries while
+MongoDB is down; no trade is ever forced.
+
+This class never talks to the broker's order system. It only receives
+websocket messages and the time, and uses the read-only gateway for an
+index price if the spot feed is silent.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import Any, Callable
+
+import pandas as pd
+
+from autotrade.config import Settings
+from autotrade.data.candle_aggregator import CandleAggregator, QuoteTick
+from autotrade.data.candles import CANDLE_COLUMNS
+from autotrade.db.guard import DatabaseUnavailable
+from autotrade.db.models import OPTIONS_TRACK, Candle, Signal
+from autotrade.db.repositories import Repositories
+from autotrade.engine.diagnostics import BatchDiagnostics
+from autotrade.engine.market_hours import ist_clock
+from autotrade.engine.reporter import EventReporter, rupees
+from autotrade.execution.costs import ChargeBreakdown
+from autotrade.options.contracts import OptionContract, OptionsUniverse, OptionType
+from autotrade.options.executor import OptionPosition, OptionsPaperExecutor
+from autotrade.options.quotes import Quote, parse_message
+from autotrade.risk.risk_manager import RiskManager
+from autotrade.strategy.ema_vwap_rsi import EmaVwapRsiConfig, EmaVwapRsiStrategy
+from autotrade.timeutils import IST, ensure_utc, ist_today
+
+logger = logging.getLogger(__name__)
+
+NSE_CM, NSE_FO = 1, 2  # websocket exchange segments
+QUOTE_MODE, SNAP_QUOTE_MODE = 2, 3
+STRATEGY_NAME = "ema_vwap_rsi_options"
+DAILY_STOP_KEY = "options_daily_stop"
+SPOT_MAX_AGE = timedelta(seconds=60)
+PENDING_ENTRY_TIMEOUT = timedelta(minutes=3)
+PENDING_EXIT_WAIT = timedelta(seconds=20)  # then use the last known quote
+KILL_SWITCH_EVERY = timedelta(seconds=30)
+HISTORY_BARS = 600
+
+
+@dataclass
+class PendingEntry:
+    signal: Signal
+    option_type: OptionType
+    known_at: datetime  # signal candle close; the fill is the first option tick at/after this
+    contract: OptionContract | None = None
+    spot: float | None = None
+
+
+def options_strategy(settings: Settings) -> EmaVwapRsiStrategy:
+    """Same rules and numbers as the equity strategy; SHORT enabled for this track only."""
+    config = EmaVwapRsiConfig.from_settings(settings).model_copy(update={"allow_short": True})
+    return EmaVwapRsiStrategy(config)
+
+
+class OptionsTrack:
+    name = OPTIONS_TRACK
+
+    def __init__(
+        self,
+        settings: Settings,
+        repos: Repositories,
+        universe: OptionsUniverse,
+        reporter: EventReporter,
+        feed: Any = None,  # MarketFeed (set_group) or None in tests
+        spot_fallback: Callable[[], float | None] | None = None,  # read-only LTP of the index
+        started_at: datetime | None = None,
+    ) -> None:
+        self.settings = settings
+        self.repos = repos
+        self.universe = universe
+        self.reporter = reporter
+        self.feed = feed
+        self.spot_fallback = spot_fallback
+        self.strategy = options_strategy(settings)
+        self.executor = OptionsPaperExecutor(settings, repos)
+        self.risk = RiskManager(settings, repos.system_state, None, db_status=getattr(repos, "guard", None))
+        self.future_symbol = universe.future.trading_symbol
+        self.aggregator = CandleAggregator(started_at=started_at or datetime.now(IST))
+        self.history = pd.DataFrame(columns=CANDLE_COLUMNS)
+        self.options_by_token = universe.by_token()
+        self.spot: Quote | None = None
+        self.quotes: dict[str, Quote] = {}  # option token -> latest quote
+        self.pending_entry: PendingEntry | None = None
+        self.pending_exit: tuple[str, datetime] | None = None  # (reason, since)
+        self.stopped_reason: str | None = None  # set when the track stops for the day
+        self.subscribed_atm: float | None = None
+        self.subscribed_tokens: list[str] = []
+        self._next_kill_check: datetime | None = None
+        self.candles_processed = 0
+        self.signals_today = 0
+
+    # ------------------------------------------------------------ start-up
+
+    def start(self, now: datetime) -> None:
+        """Restart safety: today's options P&L/entries, a held position, the daily stop."""
+        now = ensure_utc(now)
+        self.executor.load_today(now)
+        state = self._get_state(DAILY_STOP_KEY)
+        if isinstance(state, dict) and state.get("trade_date") == ist_today(now).isoformat():
+            self.stopped_reason = f"daily max loss reached earlier today ({state.get('reason', '')})"
+        try:
+            open_positions = self.repos.positions.find_open(track=OPTIONS_TRACK)
+        except DatabaseUnavailable:
+            open_positions = []
+        for p in open_positions:
+            contract = OptionContract.model_validate(p.details["contract"])
+            self.executor.restore(OptionPosition(
+                contract=contract, quantity=p.quantity, entry_time=p.opened_at, entry_price=p.avg_price,
+                planned_entry_price=float(p.details.get("planned_entry_price", p.avg_price)),
+                stop_loss=float(p.stop_loss or 0.05), target=float(p.target or p.avg_price),
+                signal_id=p.signal_id, entry_order_id=p.entry_order_id or "",
+                entry_charges=ChargeBreakdown(**p.details.get("entry_charges", {})),
+                last_price=float(p.last_price or p.avg_price)))
+            self.options_by_token.setdefault(contract.token, contract)
+            if ist_today(p.opened_at) != ist_today(now):
+                self._close(p.last_price or p.avg_price, p.last_price or p.avg_price, now,
+                            "STALE_PREVIOUS_DAY", "last known price")
+            else:
+                self.reporter.info(f"OPTIONS restart: reloaded open paper position {contract.trading_symbol} "
+                                   f"x{p.quantity} @ {p.avg_price:.2f}")
+            break  # at most one
+        self.reporter.info(
+            f"OPTIONS track ready: signals from {self.future_symbol}; options expiry "
+            f"{self.universe.expiry:%d %b %Y}; lot size {self.universe.lot_size}; "
+            f"strike step {self.universe.strike_step:g}")
+
+    def load_history(self, frame: pd.DataFrame) -> int:
+        frame = frame[CANDLE_COLUMNS].copy()
+        frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
+        self.history = self._tidy(frame)
+        return len(self.history)
+
+    def subscribe(self) -> None:
+        """Futures + index (QUOTE) now; strikes once the spot price is known."""
+        if self.feed is None:
+            return
+        self.feed.set_group("options_futures", QUOTE_MODE, NSE_FO, [self.universe.future.token])
+        self.feed.set_group("options_index", QUOTE_MODE, NSE_CM, [self.universe.index.token])
+        self._refresh_strikes(force=True)
+
+    # ------------------------------------------------------------ live data
+
+    def on_messages(self, messages: list[dict[str, Any]], now: datetime) -> None:
+        for message in messages:
+            quote = parse_message(message)
+            if quote is not None:
+                self._on_quote(quote)
+        self._try_fill_entry(ensure_utc(now))
+
+    def _on_quote(self, q: Quote) -> None:
+        if q.exchange_type == NSE_FO and q.token == self.universe.future.token:
+            self.aggregator.add_tick(QuoteTick(symbol=self.future_symbol, price=q.ltp,
+                                               cumulative_volume=q.cumulative_volume, timestamp=q.timestamp))
+        elif q.exchange_type == NSE_CM and q.token == self.universe.index.token:
+            self.spot = q
+            self._refresh_strikes()
+        elif q.exchange_type == NSE_FO and q.token in self.options_by_token:
+            self.quotes[q.token] = q
+            pos = self.executor.position
+            if pos is not None and pos.contract.token == q.token:
+                self.executor.mark_price(q.ltp)
+                self._check_exits(q, ensure_utc(q.timestamp))
+
+    def step(self, now: datetime) -> None:
+        now = ensure_utc(now)
+        for agg in self.aggregator.close_due(now):
+            self._on_candle(agg.candle, partial=agg.partial)
+        if self._next_kill_check is None or now >= self._next_kill_check:
+            self._next_kill_check = now + KILL_SWITCH_EVERY
+            if self.risk.manual_kill_switch_active():
+                self._request_exit("KILL_SWITCH", now)
+                self._drop_pending("manual kill switch is ON")
+        self._clock_exits(now)
+        self._try_fill_entry(now)
+
+    # ------------------------------------------------------------ signals
+
+    def _on_candle(self, candle: Candle, partial: bool) -> None:
+        end = candle.timestamp + timedelta(minutes=5)
+        self.candles_processed += 1
+        try:
+            self.repos.candles.upsert_many([candle])
+        except DatabaseUnavailable:
+            pass
+        row = pd.DataFrame([{c: getattr(candle, c) for c in CANDLE_COLUMNS}])
+        row["timestamp"] = pd.to_datetime(row["timestamp"], utc=True)
+        self.history = self._tidy(pd.concat([self.history, row], ignore_index=True)
+                                  if not self.history.empty else row)
+        if partial:
+            self.reporter.info(f"OPTIONS {ist_clock(end)} — {self.future_symbol} candle incomplete "
+                               f"(started mid-candle); no signal from it")
+            return
+        signal, flags = self.strategy.evaluate_latest(self.future_symbol, self.history, now=end)
+        diag = BatchDiagnostics()
+        diag.add(flags)
+        self.reporter.emit("candle_batch",
+                           f"OPTIONS {ist_clock(end)} — {self.future_symbol} close {candle.close:.2f}, "
+                           f"{'signal ' + signal.side if signal else 'no signal'}{diag.text()}"
+                           f"{self._status_suffix()}", conditions=diag.as_dict())
+
+        # Opposite EMA cross closes the held option (at the next option tick).
+        pos = self.executor.position
+        if pos is not None and flags and flags.get("ready"):
+            if (pos.contract.option_type == "CE" and flags.get("short_cross")) or \
+                    (pos.contract.option_type == "PE" and flags.get("cross")):
+                self._request_exit("OPPOSITE_CROSS", end)
+
+        if signal is None:
+            return
+        signal = signal.model_copy(update={"track": OPTIONS_TRACK, "strategy": STRATEGY_NAME})
+        self.signals_today += 1
+        try:
+            self.repos.signals.insert(signal)
+        except DatabaseUnavailable:
+            pass
+        option_type: OptionType = "CE" if signal.side == "LONG" else "PE"
+        self.reporter.emit("signal", f"OPTIONS {ist_clock(signal.timestamp)}   SIGNAL   {signal.side} "
+                                     f"{self.future_symbol} -> buy ATM {'CALL' if option_type == 'CE' else 'PUT'}"
+                                     f" — {signal.reason}", signal_id=signal.signal_id, side=signal.side)
+        reason = self._entry_block_reason(end, check_window=False)
+        if reason is None and self.pending_entry is not None:
+            reason = "an entry is already waiting to fill"
+        if reason is not None:
+            self._skip(signal, reason, end)
+            return
+        self.pending_entry = PendingEntry(signal=signal, option_type=option_type, known_at=end)
+
+    # ------------------------------------------------------------ entries
+
+    def _entry_block_reason(self, now: datetime, check_window: bool = True) -> str | None:
+        s = self.settings
+        t = now.astimezone(IST).time()
+        if self.stopped_reason:
+            return f"options track stopped for today: {self.stopped_reason}"
+        if self.risk.manual_kill_switch_active():
+            return "manual kill switch is ON (system_state.kill_switch)"
+        if not self.risk.database_ok():
+            return "MongoDB is unavailable: new entries are blocked"
+        if self.executor.position is not None:
+            return f"max 1 open options position (holding {self.executor.position.contract.trading_symbol})"
+        if self.pending_exit is not None:
+            return "an exit is still pending"
+        if check_window and not (s.options_entry_start_time <= t <= s.options_entry_end_time):
+            return (f"outside options entry window {s.options_entry_start_time:%H:%M}-"
+                    f"{s.options_entry_end_time:%H:%M} IST (now {t:%H:%M})")
+        if self.executor.daily_pnl() <= -s.options_daily_max_loss:
+            return f"options daily max loss {rupees(s.options_daily_max_loss)} reached"
+        return None
+
+    def _spot_price(self, now: datetime) -> float | None:
+        if self.spot is not None and now - ensure_utc(self.spot.timestamp) <= SPOT_MAX_AGE:
+            return self.spot.ltp
+        if self.spot_fallback is not None:
+            try:
+                return self.spot_fallback()
+            except Exception as exc:
+                logger.warning("Options track: index LTP fallback failed: %s", exc)
+        return None
+
+    def _try_fill_entry(self, now: datetime) -> None:
+        pending = self.pending_entry
+        if pending is None or now < pending.known_at:
+            return
+        reason = self._entry_block_reason(now)
+        if reason is not None:
+            self._skip(pending.signal, reason, now)
+            return
+        if now - pending.known_at > PENDING_ENTRY_TIMEOUT:
+            why = ("no NIFTY spot price to choose the ATM strike" if pending.contract is None
+                   else f"no price for {pending.contract.trading_symbol}")
+            self._skip(pending.signal, f"{why} within {int(PENDING_ENTRY_TIMEOUT.total_seconds() // 60)} "
+                                       f"minutes of the signal", now)
+            return
+        # ATM is worked out again on every try, so it is the ATM at the FILL moment.
+        spot = self._spot_price(now)
+        if spot is not None:
+            atm = self.universe.atm_strike(spot)
+            pending.contract, pending.spot = self.universe.contract(atm, pending.option_type), spot
+            self._refresh_strikes(spot=spot)
+        if pending.contract is None:
+            return  # wait for a spot price
+        contract = pending.contract
+        q = self.quotes.get(contract.token)
+        if q is None or ensure_utc(q.timestamp) < pending.known_at:
+            return  # wait for the first option tick after the candle closed
+        planned = q.ltp
+        if q.ask is not None:
+            fill, source = q.ask, "best ask"
+        else:
+            fill = round(planned * (1 + self.settings.options_slippage_pct / 100), 2)
+            source = f"LTP + {self.settings.options_slippage_pct:g}% slippage"
+        cost = fill * contract.lot_size
+        if cost > self.settings.options_capital:
+            self._skip(pending.signal, f"1 lot of {contract.trading_symbol} costs {rupees(cost)}, more "
+                                       f"than options capital {rupees(self.settings.options_capital)}", now)
+            return
+        at = ensure_utc(q.timestamp)
+        self.pending_entry = None
+        pos = self.executor.buy_to_open(contract, planned, fill, at, pending.signal, source)
+        self.reporter.emit("entry", (
+            f"OPTIONS {ist_clock(at)}   ENTRY    PAPER BUY {contract.trading_symbol} x{pos.quantity} "
+            f"(1 lot) @ {fill:.2f} [{source}; planned {planned:.2f}, slippage {fill - planned:+.2f}] "
+            f"spot {pending.spot:.2f} -> ATM {contract.strike:g} | stop {pos.stop_loss:.2f}, "
+            f"target {pos.target:.2f}, time stop {ist_clock(at + timedelta(minutes=self.settings.options_time_stop_min))}"),
+            symbol=contract.trading_symbol, planned=planned, fill=fill)
+
+    def _skip(self, signal: Signal, reason: str, at: datetime) -> None:
+        if self.pending_entry is not None and self.pending_entry.signal.signal_id == signal.signal_id:
+            self.pending_entry = None
+        self.reporter.emit("skipped", f"OPTIONS {ist_clock(at)}   SKIPPED  {signal.side} -> "
+                                      f"{'CALL' if signal.side == 'LONG' else 'PUT'} — {reason}",
+                           signal_id=signal.signal_id, reason=reason)
+
+    def _drop_pending(self, reason: str) -> None:
+        if self.pending_entry is not None:
+            self._skip(self.pending_entry.signal, reason, self.pending_entry.known_at)
+
+    # ------------------------------------------------------------ exits
+
+    def _check_exits(self, q: Quote, at: datetime) -> None:
+        """Every tick of the held option. First rule that fires wins."""
+        pos = self.executor.position
+        assert pos is not None
+        s = self.settings
+        reason = None
+        if q.ltp <= pos.stop_loss:
+            reason = "STOP_LOSS"
+        elif q.ltp >= pos.target:
+            reason = "TARGET"
+        elif at >= ensure_utc(pos.entry_time) + timedelta(minutes=s.options_time_stop_min):
+            reason = "TIME_STOP"
+        elif at.astimezone(IST).time() >= s.options_square_off_time:
+            reason = "SQUARE_OFF"
+        elif self.pending_exit is not None:
+            reason = self.pending_exit[0]
+        elif self.executor.daily_pnl() <= -s.options_daily_max_loss:
+            reason = "DAILY_LOSS"
+        if reason is not None:
+            self._exit_with_quote(q, at, reason)
+
+    def _clock_exits(self, now: datetime) -> None:
+        """Time-based exits when the option is not ticking: use the last known quote."""
+        pos = self.executor.position
+        if pos is None:
+            return
+        s = self.settings
+        if now >= ensure_utc(pos.entry_time) + timedelta(minutes=s.options_time_stop_min):
+            self._request_exit("TIME_STOP", now)
+        if now.astimezone(IST).time() >= s.options_square_off_time:
+            self._request_exit("SQUARE_OFF", now)
+        if self.executor.daily_pnl() <= -s.options_daily_max_loss:
+            self._request_exit("DAILY_LOSS", now)
+        if self.pending_exit is None:
+            return
+        reason, since = self.pending_exit
+        urgent = reason in ("SQUARE_OFF", "KILL_SWITCH", "TIME_STOP", "DAILY_LOSS")
+        q = self.quotes.get(pos.contract.token)
+        if (urgent or now - since >= PENDING_EXIT_WAIT) and q is not None:
+            self._exit_with_quote(q, now, reason)
+        elif q is None and now - since >= PENDING_EXIT_WAIT:
+            self._close(pos.last_price, pos.last_price, now, reason, "last known price (no option quote)")
+
+    def _request_exit(self, reason: str, at: datetime) -> None:
+        if self.executor.position is not None and self.pending_exit is None:
+            self.pending_exit = (reason, ensure_utc(at))
+
+    def _exit_with_quote(self, q: Quote, at: datetime, reason: str) -> None:
+        planned = q.ltp
+        if q.bid is not None:
+            fill, source = q.bid, "best bid"
+        else:
+            fill = round(max(planned * (1 - self.settings.options_slippage_pct / 100), 0.05), 2)
+            source = f"LTP - {self.settings.options_slippage_pct:g}% slippage"
+        self._close(planned, fill, at, reason, source)
+
+    def _close(self, planned: float, fill: float, at: datetime, reason: str, source: str) -> None:
+        pos = self.executor.position
+        assert pos is not None
+        trade = self.executor.sell_to_close(pos.contract.trading_symbol, planned, fill, at, reason, source)
+        self.pending_exit = None
+        self.reporter.emit("exit", (
+            f"OPTIONS {ist_clock(at)}   EXIT     PAPER SELL {trade.symbol} {reason} @ {fill:.2f} "
+            f"[{source}; planned {planned:.2f}] — gross {rupees(trade.gross_pnl, True)}, charges "
+            f"{rupees(trade.charges)}, net {rupees(trade.net_pnl, True)} | options P&L today "
+            f"{rupees(self.executor.realised_pnl_today, True)}"), symbol=trade.symbol, reason=reason,
+            net_pnl=trade.net_pnl)
+        self._refresh_strikes()
+        if reason == "DAILY_LOSS" or self.executor.realised_pnl_today <= -self.settings.options_daily_max_loss:
+            self._stop_for_day(f"loss {rupees(self.executor.realised_pnl_today, True)} after charges", at)
+
+    def _stop_for_day(self, reason: str, at: datetime) -> None:
+        if self.stopped_reason:
+            return
+        self.stopped_reason = reason
+        self._drop_pending("options daily max loss reached")
+        try:
+            self.repos.system_state.set(DAILY_STOP_KEY, {"trade_date": ist_today(at).isoformat(),
+                                                         "reason": reason})
+        except DatabaseUnavailable:
+            pass
+        self.reporter.warning(f"OPTIONS daily max loss {rupees(self.settings.options_daily_max_loss)} "
+                              f"reached ({reason}): options track stopped for today. Equity is not affected.")
+
+    # ------------------------------------------------------------ subscriptions
+
+    def _refresh_strikes(self, spot: float | None = None, force: bool = False) -> None:
+        """Subscribe ATM +/- N strikes (CE and PE) around spot, plus the held option."""
+        price = spot if spot is not None else (self.spot.ltp if self.spot else None)
+        if price is None:
+            return
+        atm = self.universe.atm_strike(price)
+        held = self.executor.position.contract.token if self.executor.position else None
+        if atm == self.subscribed_atm and not force and (held is None or held in self.subscribed_tokens):
+            return
+        tokens = [o.token for o in self.universe.strikes_around(atm, self.settings.options_strikes_each_side)]
+        if held is not None and held not in tokens:
+            tokens.append(held)
+        self.subscribed_atm, self.subscribed_tokens = atm, sorted(tokens)
+        if self.feed is not None:
+            self.feed.set_group("options_strikes", SNAP_QUOTE_MODE, NSE_FO, self.subscribed_tokens)
+        logger.info("Options strikes: ATM %g, %d tokens", atm, len(tokens))
+
+    # ------------------------------------------------------------ helpers
+
+    def status(self) -> dict[str, Any]:
+        pos = self.executor.position
+        return {"position": pos.contract.trading_symbol if pos else None,
+                "entries_today": self.executor.trades_today,
+                "pnl_today": round(self.executor.realised_pnl_today, 2),
+                "stopped": self.stopped_reason, "atm": self.subscribed_atm,
+                "future": self.future_symbol, "expiry": self.universe.expiry.isoformat()}
+
+    def _status_suffix(self) -> str:
+        pos = self.executor.position
+        if pos is not None:
+            return f" | holding {pos.contract.trading_symbol} (last {pos.last_price:.2f})"
+        return f" | stopped: {self.stopped_reason}" if self.stopped_reason else ""
+
+    def _get_state(self, key: str) -> Any:
+        try:
+            return self.repos.system_state.get(key)
+        except DatabaseUnavailable:
+            return None
+
+    @staticmethod
+    def _tidy(frame: pd.DataFrame) -> pd.DataFrame:
+        frame = frame.drop_duplicates(subset="timestamp", keep="last").sort_values("timestamp")
+        frame = frame.astype({"open": "float64", "high": "float64", "low": "float64",
+                              "close": "float64", "volume": "int64"})
+        return frame.tail(HISTORY_BARS).reset_index(drop=True)

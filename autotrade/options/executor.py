@@ -1,0 +1,234 @@
+"""Options PAPER executor with a hard ORDER LOCK. It NEVER talks to the broker.
+
+The lock (each rule raises OptionsOrderLockError if broken):
+* Only two actions exist: BUY_TO_OPEN and SELL_TO_CLOSE. There is no way to
+  sell an option you don't hold (no writing / short options), and no way to
+  buy to close.
+* SELL_TO_CLOSE needs a matching OPEN LONG position in that exact contract,
+  and always sells exactly the quantity held.
+* Quantity is always exactly 1 lot (lot size from the scrip master). No
+  method takes a quantity argument.
+* At most 1 open options position at a time.
+* EXECUTION_MODE must be "paper".
+
+Every fill is saved with track="options_c": the planned price (LTP at that
+moment), the actual simulated fill (best ask/bid, or LTP +/- slippage), and
+the slippage between them.
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime, time, timedelta
+from typing import Any, Literal
+
+from pydantic import BaseModel
+
+from autotrade.config import ALLOWED_EXECUTION_MODE, Settings
+from autotrade.db.guard import DatabaseUnavailable
+from autotrade.db.models import OPTIONS_TRACK, PaperOrder, PaperTrade, Position, Signal
+from autotrade.db.repositories import Repositories
+from autotrade.errors import LiveTradingDisabledError
+from autotrade.execution.costs import ChargeBreakdown, ChargeRates, order_charges
+from autotrade.options.contracts import OptionContract
+from autotrade.timeutils import IST, UTC, ensure_utc, ist_today
+
+logger = logging.getLogger(__name__)
+
+LOTS_PER_TRADE = 1  # fixed by design; never configurable
+OrderAction = Literal["BUY_TO_OPEN", "SELL_TO_CLOSE"]
+ALLOWED_ACTIONS: tuple[str, ...] = ("BUY_TO_OPEN", "SELL_TO_CLOSE")
+
+
+class OptionsOrderLockError(LiveTradingDisabledError):
+    """An options paper order broke the order lock (e.g. a sell without a held long)."""
+
+
+def options_charge_rates(settings: Settings) -> ChargeRates:
+    """Options charges per executed order. Brokerage is a flat amount per order."""
+    return ChargeRates(
+        brokerage_pct=0.0,
+        brokerage_max_per_order=settings.options_brokerage_per_order,
+        brokerage_min_per_order=settings.options_brokerage_per_order,
+        stt_sell_pct=settings.options_stt_sell_pct,
+        exchange_txn_pct=settings.options_exchange_txn_pct,
+        sebi_fee_per_crore=settings.options_sebi_fee_per_crore,
+        stamp_duty_buy_pct=settings.options_stamp_duty_buy_pct,
+        gst_pct=settings.options_gst_pct,
+    )
+
+
+class OptionPosition(BaseModel):
+    contract: OptionContract
+    quantity: int
+    entry_time: datetime
+    entry_price: float
+    planned_entry_price: float
+    stop_loss: float  # premium
+    target: float  # premium
+    signal_id: str | None
+    entry_order_id: str
+    entry_charges: ChargeBreakdown
+    last_price: float
+
+    def unrealised_pnl(self) -> float:
+        """Rupees, after the entry charges already paid."""
+        return (self.last_price - self.entry_price) * self.quantity - self.entry_charges.total
+
+
+class OptionsPaperExecutor:
+    mode = "paper"
+
+    def __init__(self, settings: Settings, repos: Repositories) -> None:
+        if settings.execution_mode != ALLOWED_EXECUTION_MODE:
+            raise LiveTradingDisabledError("OptionsPaperExecutor only runs in paper mode.")
+        self.settings = settings
+        self.repos = repos
+        self.rates = options_charge_rates(settings)
+        self.position: OptionPosition | None = None
+        self.trades_today = 0
+        self.realised_pnl_today = 0.0
+        self._day: date | None = None
+
+    # ------------------------------------------------------------ the only two order actions
+
+    def buy_to_open(self, contract: OptionContract, planned_price: float, fill_price: float,
+                    at: datetime, signal: Signal | None, fill_source: str) -> OptionPosition:
+        """BUY exactly 1 lot of `contract` to open a long option position."""
+        self._check_mode()
+        if self.position is not None:
+            raise OptionsOrderLockError(
+                f"Order lock: already holding {self.position.contract.trading_symbol}; "
+                f"max 1 open options position")
+        if contract.option_type not in ("CE", "PE"):
+            raise OptionsOrderLockError(f"Order lock: unknown option type {contract.option_type!r}")
+        if contract.lot_size <= 0 or planned_price <= 0 or fill_price <= 0:
+            raise ValueError("lot size and prices must be positive")
+        at = ensure_utc(at)
+        quantity = contract.lot_size * LOTS_PER_TRADE
+        stop_gap = self.settings.options_sl_rupees / quantity
+        stop_loss = round(max(fill_price - stop_gap, 0.05), 2)
+        target = round(fill_price + self.settings.options_target_multiple * stop_gap, 2)
+        charges = order_charges("BUY", quantity, fill_price, self.rates)
+        order = self._record("BUY_TO_OPEN", contract, quantity, planned_price, fill_price, at,
+                             charges, signal.signal_id if signal else None, "signal", fill_source)
+        self.position = OptionPosition(
+            contract=contract, quantity=quantity, entry_time=at, entry_price=fill_price,
+            planned_entry_price=planned_price, stop_loss=stop_loss, target=target,
+            signal_id=signal.signal_id if signal else None, entry_order_id=order.paper_order_id,
+            entry_charges=charges, last_price=planned_price)
+        self.trades_today += 1
+        self._save_position(status="OPEN")
+        return self.position
+
+    def sell_to_close(self, trading_symbol: str, planned_price: float, fill_price: float,
+                      at: datetime, reason: str, fill_source: str) -> PaperTrade:
+        """SELL exactly the held quantity of the held contract, to close it."""
+        self._check_mode()
+        pos = self.position
+        if pos is None or pos.contract.trading_symbol != trading_symbol or pos.quantity <= 0:
+            raise OptionsOrderLockError(
+                f"Order lock: SELL of {trading_symbol} refused: no matching open long position "
+                f"(options are never written/sold short)")
+        if planned_price <= 0 or fill_price <= 0:
+            raise ValueError("prices must be positive")
+        at = ensure_utc(at)
+        exit_charges = order_charges("SELL", pos.quantity, fill_price, self.rates)
+        order = self._record("SELL_TO_CLOSE", pos.contract, pos.quantity, planned_price, fill_price,
+                             at, exit_charges, pos.signal_id, reason, fill_source)
+        all_charges = pos.entry_charges + exit_charges
+        gross = round((fill_price - pos.entry_price) * pos.quantity, 2)
+        charges_total = round(all_charges.total, 2)
+        trade = PaperTrade(
+            symbol=pos.contract.trading_symbol, direction="LONG", quantity=pos.quantity,
+            entry_order_id=pos.entry_order_id, exit_order_id=order.paper_order_id,
+            signal_id=pos.signal_id, entry_time=pos.entry_time, entry_price=pos.entry_price,
+            exit_time=at, exit_price=fill_price, exit_reason=reason, stop_loss=pos.stop_loss,
+            target=pos.target, gross_pnl=gross, charges=charges_total,
+            charges_breakdown=all_charges.rounded(), net_pnl=round(gross - charges_total, 2),
+            track=OPTIONS_TRACK, details=self._contract_details(pos.contract),
+        )
+        self.repos.paper_trades.insert(trade)
+        pos.last_price = planned_price
+        self.realised_pnl_today += trade.net_pnl
+        self._save_position(status="CLOSED", realized=trade.net_pnl)
+        self.position = None
+        return trade
+
+    # ------------------------------------------------------------ state
+
+    def mark_price(self, price: float) -> None:
+        if self.position is not None and price > 0:
+            self.position.last_price = price
+
+    def daily_pnl(self) -> float:
+        """Today's booked P&L + open position (both after charges paid so far)."""
+        return self.realised_pnl_today + (self.position.unrealised_pnl() if self.position else 0.0)
+
+    def load_today(self, now: datetime) -> None:
+        """Reload today's options entries and booked P&L from MongoDB (restart safety)."""
+        today = ist_today(now)
+        start = datetime.combine(today, time(0, 0), IST).astimezone(UTC)
+        end = start + timedelta(days=1)
+        try:
+            self.trades_today = self.repos.paper_orders.count_entries_between(start, end, track=OPTIONS_TRACK)
+            trades = self.repos.paper_trades.find_between(start, end - timedelta(microseconds=1),
+                                                          track=OPTIONS_TRACK)
+        except DatabaseUnavailable:
+            logger.warning("Options track: could not reload today's counters (MongoDB unavailable)")
+            return
+        self.realised_pnl_today = sum(t.net_pnl for t in trades)
+        self._day = today
+
+    def restore(self, position: OptionPosition) -> None:
+        if self.position is not None:
+            raise OptionsOrderLockError("Order lock: a position is already held")
+        self.position = position
+
+    # ------------------------------------------------------------ internals
+
+    def _check_mode(self) -> None:
+        if self.settings.execution_mode != ALLOWED_EXECUTION_MODE:
+            raise LiveTradingDisabledError("Options orders are paper only.")
+
+    @staticmethod
+    def _contract_details(contract: OptionContract) -> dict[str, Any]:
+        return {"token": contract.token, "strike": contract.strike, "option_type": contract.option_type,
+                "expiry": contract.expiry.isoformat() if contract.expiry else None,
+                "lot_size": contract.lot_size, "lots": LOTS_PER_TRADE}
+
+    def _record(self, action: OrderAction, contract: OptionContract, quantity: int, planned: float,
+                fill: float, at: datetime, charges: ChargeBreakdown, signal_id: str | None,
+                reason: str, fill_source: str) -> PaperOrder:
+        if action not in ALLOWED_ACTIONS:  # belt and braces: nothing else can be recorded
+            raise OptionsOrderLockError(f"Order lock: action {action!r} is not allowed")
+        if quantity != contract.lot_size * LOTS_PER_TRADE:
+            raise OptionsOrderLockError(f"Order lock: quantity must be exactly 1 lot ({contract.lot_size})")
+        order = PaperOrder(
+            symbol=contract.trading_symbol, side="BUY" if action == "BUY_TO_OPEN" else "SELL",
+            quantity=quantity, status="FILLED", signal_id=signal_id,
+            purpose="ENTRY" if action == "BUY_TO_OPEN" else "EXIT", reason=reason,
+            reference_price=planned, fill_price=fill, filled_at=at, charges=round(charges.total, 2),
+            track=OPTIONS_TRACK, slippage=round(fill - planned, 2),
+            details={**self._contract_details(contract), "action": action, "fill_source": fill_source,
+                     "planned_price": planned, "charges_breakdown": charges.rounded()},
+        )
+        self.repos.paper_orders.insert(order)
+        self.repos.audit_log.log("options_paper_fill", action=action, symbol=contract.trading_symbol,
+                                 quantity=quantity, planned=planned, fill=fill, reason=reason)
+        logger.info("OPTIONS PAPER %s %s x%d planned %.2f fill %.2f (%s)", action,
+                    contract.trading_symbol, quantity, planned, fill, fill_source)
+        return order
+
+    def _save_position(self, status: Literal["OPEN", "CLOSED"], realized: float = 0.0) -> None:
+        pos = self.position
+        assert pos is not None
+        self.repos.positions.upsert(Position(
+            symbol=pos.contract.trading_symbol, quantity=pos.quantity if status == "OPEN" else 0,
+            avg_price=pos.entry_price, stop_loss=pos.stop_loss, target=pos.target,
+            last_price=pos.last_price, signal_id=pos.signal_id, entry_order_id=pos.entry_order_id,
+            realized_pnl=realized, status=status, opened_at=pos.entry_time, track=OPTIONS_TRACK,
+            details={**self._contract_details(pos.contract), "contract": pos.contract.model_dump(mode="json"),
+                     "planned_entry_price": pos.planned_entry_price,
+                     "entry_charges": pos.entry_charges.model_dump()},
+        ))

@@ -1,5 +1,9 @@
 """Repositories for simulated trading: paper orders, paper trades, positions,
-daily summaries. Nothing here talks to the broker."""
+daily summaries. Nothing here talks to the broker.
+
+Queries take a `track` argument: "equity_a" (the default, also matches old
+records without a track), "options_c", or None for all tracks. This keeps the
+equity track's counts (trades today, P&L, open positions) free of options records."""
 
 from __future__ import annotations
 
@@ -9,7 +13,8 @@ from typing import Literal
 from pymongo import ASCENDING, DESCENDING, ReturnDocument
 
 from autotrade.db import mongo
-from autotrade.db.models import DailySummary, PaperOrder, PaperTrade, Position
+from autotrade.db.models import (EQUITY_TRACK, DailySummary, PaperOrder, PaperTrade, Position,
+                                 track_query)
 from autotrade.db.repo_base import Repository, to_document
 from autotrade.timeutils import ensure_utc, utc_now
 
@@ -36,22 +41,25 @@ class PaperOrderRepository(Repository[PaperOrder]):
     def find_open(self) -> list[PaperOrder]:
         return self._load_many(self.collection.find({"status": "OPEN"}).sort("created_at", ASCENDING))
 
-    def find_entries_between(self, start: datetime, end: datetime) -> list[PaperOrder]:
+    def find_entries_between(self, start: datetime, end: datetime,
+                             track: str | None = EQUITY_TRACK) -> list[PaperOrder]:
         """Filled ENTRY orders with start <= filled_at < end, oldest first."""
         query = {"purpose": "ENTRY", "status": "FILLED",
-                 "filled_at": {"$gte": ensure_utc(start), "$lt": ensure_utc(end)}}
+                 "filled_at": {"$gte": ensure_utc(start), "$lt": ensure_utc(end)}, **track_query(track)}
         return self._load_many(self.collection.find(query).sort("filled_at", ASCENDING))
 
-    def find_latest_entry(self, symbol: str) -> PaperOrder | None:
+    def find_latest_entry(self, symbol: str, track: str | None = EQUITY_TRACK) -> PaperOrder | None:
         """The most recent filled ENTRY order for a symbol."""
-        doc = self.collection.find_one({"symbol": symbol, "purpose": "ENTRY", "status": "FILLED"},
+        doc = self.collection.find_one({"symbol": symbol, "purpose": "ENTRY", "status": "FILLED",
+                                        **track_query(track)},
                                        sort=[("filled_at", DESCENDING)])
         return self._load(doc)
 
-    def count_entries_between(self, start: datetime, end: datetime) -> int:
+    def count_entries_between(self, start: datetime, end: datetime,
+                              track: str | None = EQUITY_TRACK) -> int:
         """Filled ENTRY orders with start <= filled_at < end (trades opened)."""
         query = {"purpose": "ENTRY", "status": "FILLED",
-                 "filled_at": {"$gte": ensure_utc(start), "$lt": ensure_utc(end)}}
+                 "filled_at": {"$gte": ensure_utc(start), "$lt": ensure_utc(end)}, **track_query(track)}
         return self.collection.count_documents(query)
 
 
@@ -59,9 +67,10 @@ class PaperTradeRepository(Repository[PaperTrade]):
     collection_name = mongo.PAPER_TRADES
     model = PaperTrade
 
-    def find_between(self, start: datetime, end: datetime) -> list[PaperTrade]:
+    def find_between(self, start: datetime, end: datetime,
+                     track: str | None = EQUITY_TRACK) -> list[PaperTrade]:
         """Completed trades whose EXIT happened between start and end."""
-        query = {"exit_time": {"$gte": ensure_utc(start), "$lte": ensure_utc(end)}}
+        query = {"exit_time": {"$gte": ensure_utc(start), "$lte": ensure_utc(end)}, **track_query(track)}
         return self._load_many(self.collection.find(query).sort("exit_time", ASCENDING))
 
     def find_for_order(self, paper_order_id: str) -> list[PaperTrade]:
@@ -83,8 +92,9 @@ class PositionRepository(Repository[Position]):
     def get(self, symbol: str) -> Position | None:
         return self._load(self.collection.find_one({"symbol": symbol}))
 
-    def find_open(self) -> list[Position]:
-        return self._load_many(self.collection.find({"status": "OPEN"}).sort("symbol", ASCENDING))
+    def find_open(self, track: str | None = EQUITY_TRACK) -> list[Position]:
+        query = {"status": "OPEN", **track_query(track)}
+        return self._load_many(self.collection.find(query).sort("symbol", ASCENDING))
 
 
 class DailySummaryRepository(Repository[DailySummary]):

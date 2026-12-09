@@ -23,6 +23,8 @@ import os
 from datetime import datetime, timedelta
 from typing import Any, Callable, Protocol
 
+NSE_CM = 1  # websocket exchange segment of NSE cash-market equities
+
 from autotrade.data.candle_aggregator import CandleAggregator, parse_quote
 from autotrade.engine.catch_up import GapFiller
 from autotrade.engine.market_hours import ist_clock, market_close_at, market_open_at
@@ -61,6 +63,7 @@ class LiveSession:
         stale_feed_seconds: float = 60,
         reconnect_wait_seconds: tuple[float, float] = (10, 120),
         warmup_retrier: WarmupRetrier | None = None,
+        side_tracks: list[Any] | None = None,
     ) -> None:
         self.engine = engine
         self.aggregator = aggregator
@@ -69,6 +72,9 @@ class LiveSession:
         self.reporter = reporter
         self.gap_filler = gap_filler
         self.warmup_retrier = warmup_retrier
+        # Extra paper tracks (the options track) wrapped in IsolatedTrack: they get
+        # every message and a step() call, and can never raise into this loop.
+        self.side_tracks = list(side_tracks or [])
         self.db_guard = getattr(engine.repos, "guard", None)
         self.heartbeat_every = timedelta(seconds=heartbeat_seconds)
         self.stale_after = timedelta(seconds=stale_feed_seconds)
@@ -110,7 +116,7 @@ class LiveSession:
 
     def handle_messages(self, messages: list[dict[str, Any]], now: datetime) -> None:
         for message in messages:
-            tick = parse_quote(message, self.token_to_symbol)
+            tick = parse_quote(message, self.token_to_symbol, exchange_type=NSE_CM)
             if tick is None:
                 continue
             self.ticks += 1
@@ -119,6 +125,8 @@ class LiveSession:
         if messages:
             self.last_message_at = ensure_utc(now)
             self._wait = self.wait_min
+        for track in self.side_tracks:
+            track.on_messages(messages, now)
 
     def step(self, now: datetime) -> None:
         now = ensure_utc(now)
@@ -135,6 +143,8 @@ class LiveSession:
                 partial = {c.candle.symbol for c in closed if c.partial}
             self.engine.on_candle_batch(candles, skip_signals=partial)
         self.engine.on_clock(now)
+        for track in self.side_tracks:
+            track.step(now)
         self._watch_feed(now)
         if self._next_heartbeat is None or now >= self._next_heartbeat:
             self.engine.check_kill_switch(now)
@@ -165,6 +175,8 @@ class LiveSession:
             value.update(self.db_guard.status_info())
         if self.warmup_retrier is not None:
             value["warmup_pending"] = self.warmup_retrier.pending
+        for track in self.side_tracks:
+            value[f"track_{track.name}"] = track.status()
         try:
             # If MongoDB is down this is queued (only the newest heartbeat is kept).
             self.engine.repos.system_state.set(HEARTBEAT_KEY, value)

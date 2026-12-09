@@ -69,6 +69,48 @@ def format_settings_summary(settings: Settings, unknown_keys: list[str] | None =
         f"  Secrets in .env    : {', '.join(present) or 'none'} set"
         + (f"; MISSING: {', '.join(missing)}" if missing else ""),
     ]
+    lines += format_options_summary(s)
     for key in unknown_keys or []:
         lines.append(f"  WARNING: .env has '{key}', which the bot does not use (check the spelling)")
     return "\n".join(lines)
+
+
+CHARGES_PAGE_HINT = ("Check Angel One's official charges page (angelone.in -> Pricing / "
+                     "'Brokerage charges', the F&O OPTIONS column) and NSE's current "
+                     "transaction-charge rate, then set OPTIONS_CHARGES_VERIFIED=true in .env.")
+
+
+def options_charges_warning(settings: Settings) -> str | None:
+    """Startup warning while the options charges have not been checked by a person."""
+    if not settings.options_track_enabled or settings.options_charges_verified:
+        return None
+    return ("WARNING: OPTIONS CHARGES ARE UNVERIFIED — options P&L may be off. " + CHARGES_PAGE_HINT)
+
+
+def format_options_summary(settings: Settings) -> list[str]:
+    s = settings
+    if not s.options_track_enabled:
+        return ["  Options track (C)  : OFF (set OPTIONS_TRACK_ENABLED=true for a paper dry run)"]
+    stop = s.options_sl_rupees
+    lines = [
+        "  --- OPTIONS PAPER TRACK (C): NIFTY, BUY-ONLY, 1 lot, paper ---",
+        f"  Options capital    : {_rupees(s.options_capital)} (separate from equity)",
+        f"  Underlying         : {s.options_underlying} futures signal -> ATM CALL (long) / PUT (short)",
+        f"  Stop / target      : {_rupees(stop)} per lot / {_rupees(stop * s.options_target_multiple)} "
+        f"per lot ({s.options_target_multiple:g}x)",
+        f"  Time stop          : {s.options_time_stop_min} minutes",
+        f"  Daily max loss     : {_rupees(s.options_daily_max_loss)} (after charges), then stop for the day",
+        f"  Entry window (IST) : {s.options_entry_start_time:%H:%M}-{s.options_entry_end_time:%H:%M}, "
+        f"forced exit {s.options_square_off_time:%H:%M}",
+        f"  Strikes subscribed : ATM +/- {s.options_strikes_each_side}; futures roll "
+        f"{s.options_futures_roll_days} trading days before expiry",
+        f"  Fill slippage      : {s.options_slippage_pct:g}% (only when no bid/ask is available)",
+        f"  Options charges    : brokerage {_rupees(s.options_brokerage_per_order)}/order, STT "
+        f"{s.options_stt_sell_pct:g}% sell, exchange {s.options_exchange_txn_pct:g}%, stamp "
+        f"{s.options_stamp_duty_buy_pct:g}% buy, GST {s.options_gst_pct:g}% — "
+        f"{'verified' if s.options_charges_verified else 'UNVERIFIED'}",
+    ]
+    warning = options_charges_warning(s)
+    if warning:
+        lines.append(f"  {warning}")
+    return lines
