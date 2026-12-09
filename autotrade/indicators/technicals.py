@@ -96,6 +96,22 @@ def volume_average(volume: pd.Series, period: int = 20) -> pd.Series:
     return volume.astype("float64").rolling(period, min_periods=period).mean().shift(1)
 
 
+def atr(candles: pd.DataFrame, period: int = 14) -> pd.Series:
+    """Average True Range with Wilder's smoothing (for ANALYSIS only: no rule uses it).
+
+    true range = the largest of: high - low, |high - previous close|, |low - previous close|
+    first ATR  = simple average of the first `period` true ranges (from the 2nd candle on);
+    after that: ATR = (previous ATR * (period - 1) + true range) / period
+    First value at row `period`.
+    """
+    _check_columns(candles)
+    high, low = candles["high"].astype("float64"), candles["low"].astype("float64")
+    prev_close = candles["close"].astype("float64").shift(1)
+    true_range = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()],
+                           axis=1).max(axis=1, skipna=False).iloc[1:]
+    return _seeded_smoothing(true_range, period, alpha=1.0 / period).reindex(candles.index)
+
+
 def _check_columns(candles: pd.DataFrame) -> None:
     missing = [c for c in REQUIRED_COLUMNS if c not in candles.columns]
     if missing:

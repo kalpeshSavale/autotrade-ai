@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Iterable
+from typing import Any, Iterable
 
 import pandas as pd
 from pymongo import ASCENDING, DESCENDING, UpdateOne
 
 from autotrade.db import mongo
-from autotrade.db.models import Candle, Signal
+from autotrade.db.models import Candle, Signal, track_query
 from autotrade.db.repo_base import Repository, to_document
 from autotrade.timeutils import ensure_utc
 
@@ -74,6 +74,17 @@ class SignalRepository(Repository[Signal]):
         cursor = self.collection.find({"symbol": symbol}).sort("timestamp", DESCENDING).limit(limit)
         return self._load_many(cursor)
 
-    def find_between(self, start: datetime, end: datetime) -> list[Signal]:
-        query = {"timestamp": {"$gte": ensure_utc(start), "$lte": ensure_utc(end)}}
+    def find_between(self, start: datetime, end: datetime, track: str | None = None) -> list[Signal]:
+        """Signals whose candle started between start and end (track=None: all tracks)."""
+        query = {"timestamp": {"$gte": ensure_utc(start), "$lte": ensure_utc(end)}, **track_query(track)}
         return self._load_many(self.collection.find(query).sort("timestamp", ASCENDING))
+
+    def get(self, signal_id: str) -> Signal | None:
+        return self._load(self.collection.find_one({"signal_id": signal_id}))
+
+    def set_outcome(self, signal_id: str, outcome: str, at: datetime, **fields: Any) -> None:
+        """Record what happened to a signal: ENTERED or SKIPPED (with the reason).
+        A signal's final outcome is written once; later calls do not overwrite it."""
+        update = {"outcome": outcome, "outcome_at": ensure_utc(at), **fields}
+        self.collection.update_one(
+            {"signal_id": signal_id, "outcome": {"$nin": ["ENTERED", "SKIPPED"]}}, {"$set": update})

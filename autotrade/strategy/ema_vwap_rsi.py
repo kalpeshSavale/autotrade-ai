@@ -22,7 +22,10 @@ from pydantic import BaseModel, Field, model_validator
 
 from autotrade.config import Settings
 from autotrade.db.models import Signal
-from autotrade.indicators.technicals import add_indicators
+from autotrade.indicators.technicals import add_indicators, atr
+
+# ATR is stored with each signal for later analysis only; no entry rule uses it.
+ATR_PERIOD = 14
 from autotrade.strategy.base import Strategy, closed_candles
 
 
@@ -136,12 +139,16 @@ def describe(row: pd.Series, side: Literal["LONG", "SHORT"]) -> str:
             f"RSI {row['rsi']:.0f}, volume {ratio:.1f}x")
 
 
-def indicator_snapshot(row: pd.Series) -> dict[str, float]:
+def indicator_snapshot(row: pd.Series, atr_value: float | None = None) -> dict[str, float]:
+    """All indicator values on the signal candle (ema_fast/ema_slow are EMA 9/21 with
+    the default settings; the exact periods are in the strategy version)."""
     values = {
         "close": row["close"], "ema_fast": row["ema_fast"], "ema_slow": row["ema_slow"],
         "vwap": row["vwap"], "rsi": row["rsi"], "volume": row["volume"],
         "volume_avg": row["volume_avg"], "volume_ratio": row["volume"] / row["volume_avg"],
     }
+    if atr_value is not None and not pd.isna(atr_value):
+        values["atr"] = atr_value
     return {k: round(float(v), 4) for k, v in values.items()}
 
 
@@ -164,7 +171,9 @@ class EmaVwapRsiStrategy(Strategy):
         cfg = self.config
         ind = add_indicators(candles, cfg.ema_fast, cfg.ema_slow, cfg.rsi_period, cfg.volume_avg_period)
         sides = evaluate_rules(ind, cfg)
-        return [self._signal(symbol, ind.loc[idx], sides[idx]) for idx in sides[sides.notna()].index]
+        hits = sides[sides.notna()].index
+        atr_values = atr(ind, ATR_PERIOD) if len(hits) else None
+        return [self._signal(symbol, ind.loc[idx], sides[idx], atr_values[idx]) for idx in hits]
 
     def evaluate_latest(
         self, symbol: str, candles: pd.DataFrame, now: datetime | None = None
@@ -181,10 +190,13 @@ class EmaVwapRsiStrategy(Strategy):
         conditions = rule_conditions(ind, cfg)
         side = evaluate_rules(ind, cfg, conditions).iloc[-1]
         flags = condition_flags(conditions.iloc[-1], cfg.allow_short)
-        signal = self._signal(symbol, ind.iloc[-1], side) if side is not None else None
+        signal = None
+        if side is not None:  # ATR only when there is a signal to store it with
+            signal = self._signal(symbol, ind.iloc[-1], side, atr(ind, ATR_PERIOD).iloc[-1])
         return signal, flags
 
-    def _signal(self, symbol: str, row: pd.Series, side: Literal["LONG", "SHORT"]) -> Signal:
+    def _signal(self, symbol: str, row: pd.Series, side: Literal["LONG", "SHORT"],
+                atr_value: float | None = None) -> Signal:
         return Signal(
             symbol=symbol,
             timestamp=pd.Timestamp(row["timestamp"]).to_pydatetime(),
@@ -192,5 +204,5 @@ class EmaVwapRsiStrategy(Strategy):
             side=side,
             price=float(row["close"]),
             reason=describe(row, side),
-            indicators=indicator_snapshot(row),
+            indicators=indicator_snapshot(row, atr_value),
         )

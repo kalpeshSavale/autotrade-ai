@@ -14,7 +14,10 @@ What it does:
   5. Stream live prices (websocket), build 5-minute candles, and run the
      strategy -> risk manager -> paper executor on every closed candle.
   6. Square off all paper positions at 15:15; stop at 15:30.
-  7. Optional Telegram alerts (start/stop, problems, trades, 15:31 summary).
+  7. Trade journal: the strategy version, this run (start/stop/restarts,
+     settings, symbols, warm-up failures), every signal's outcome and
+     per-batch stats are saved to MongoDB (see scripts\\journal_report.py).
+  8. Optional Telegram alerts (start/stop, problems, trades, 15:31 summary).
      They run in the background and can never slow down or stop trading.
 If MongoDB goes down during the day, the trader keeps running: new entries
 are blocked, open paper positions are still managed (stop-loss, target,
@@ -56,7 +59,10 @@ from autotrade.engine.trading_engine import TradingEngine  # noqa: E402
 from autotrade.engine.warmup_retry import WarmupRetrier  # noqa: E402
 from autotrade.execution.factory import create_executor  # noqa: E402
 from autotrade.log_redaction import ConsoleFormatter, install_log_redaction, short_error  # noqa: E402
+from autotrade.journal.runs import RunRecorder  # noqa: E402
+from autotrade.journal.versions import build_version, git_commit  # noqa: E402
 from autotrade.options.setup import build_options_track  # noqa: E402
+from autotrade.options.track import STRATEGY_NAME as OPTIONS_STRATEGY_NAME  # noqa: E402
 from autotrade.reports.daily_report import (build_daily_report, format_daily_report,  # noqa: E402
                                             format_memory_summary)
 from autotrade.db.models import EQUITY_TRACK, OPTIONS_TRACK  # noqa: E402
@@ -193,6 +199,7 @@ def main() -> int:
 
     client = mongo.create_client(settings)
     session = feed = live = retrier = executor = options = monitor = None
+    recorder: RunRecorder | None = None
     watchdog: LoopWatchdog | None = None
     repos: Repositories | None = None
     reporter = EventReporter(None)
@@ -226,6 +233,11 @@ def main() -> int:
         executor = create_executor(repos, settings=settings)
         strategy = EmaVwapRsiStrategy.from_settings(settings)
         engine = TradingEngine(settings, repos, strategy, executor, reporter)
+        # Trade journal: strategy version + today's run record (a restart adds to it).
+        recorder = RunRecorder(repos, settings, code_version=git_commit())
+        journal = recorder.begin(utc_now(), {EQUITY_TRACK: build_version(
+            strategy, EQUITY_TRACK, recorder.code_version)})
+        engine.journal, executor.run_id = journal, journal.run_id
         engine.start(utc_now())  # restart safety
         refresh_open_prices(engine, session.gateway, by_symbol)
 
@@ -243,6 +255,7 @@ def main() -> int:
         print(f"Warming up indicators ({len(instruments)} symbols): MongoDB first, then only "
               f"missing candles from Angel One...")
         result = warm_up(engine, fetcher, instruments, utc_now(), reporter, progress=print)
+        recorder.loaded([i.symbol for i in instruments], list(result.failed))
         if result.failed:
             retrier = WarmupRetrier([by_symbol[s] for s in result.failed],
                                     load=lambda inst, at: warmup_frame(fetcher, inst, at),
@@ -259,6 +272,12 @@ def main() -> int:
                 options = build_options_track(settings, repos, scrip_rows, fetcher, session.gateway,
                                               feed, utc_now())
                 options.reporter.listeners.append(alerts.on_report)
+                track = options.track
+                track.journal, track.executor.run_id = journal, journal.run_id
+                recorder.add_track(OPTIONS_TRACK, build_version(
+                    track.strategy, OPTIONS_TRACK, recorder.code_version, name=OPTIONS_STRATEGY_NAME), {
+                    "future": track.future_symbol, "options_expiry": track.universe.expiry.isoformat(),
+                    "lot_size": track.universe.lot_size})
             except Exception as exc:
                 logging.getLogger(__name__).exception("Options track could not start")
                 reporter.warning(f"OPTIONS track could not start ({short_error(exc)}); "
@@ -300,6 +319,8 @@ def main() -> int:
             feed.stop()
         if live is not None:
             live.write_heartbeat(utc_now(), "stopped")
+        if recorder is not None:  # how this run ended (saved before the final report)
+            recorder.end(utc_now(), stop_reason, failed, retrier.pending if retrier is not None else [])
         if session is not None:
             session.logout()
         if repos is not None:

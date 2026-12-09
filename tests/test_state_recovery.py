@@ -56,7 +56,11 @@ def test_mid_day_restart_reloads_positions_count_and_pnl(repos) -> None:
     assert report.trades_today == 2  # both entries count towards the daily limit
     assert report.realised_pnl_today == pytest.approx(booked, abs=0.01)
     original, restored = before.open_positions["INFY"], after.open_positions["INFY"]
-    assert restored.model_dump() == original.model_dump()  # same entry, size, SL, target, charges
+    # Same entry, size, SL, target, charges (the MFE/MAE price range is memory-only:
+    # after a restart it starts again and the trade is marked "partial").
+    memory_only = {"high_seen", "low_seen", "excursion_partial"}
+    assert restored.model_dump(exclude=memory_only) == original.model_dump(exclude=memory_only)
+    assert restored.excursion_partial is True
     assert after.account_snapshot().trades_today == 2
 
     # The restored position keeps working: its stop-loss closes it normally.

@@ -5,6 +5,7 @@ from typing import Any
 
 from pymongo.database import Database
 
+from autotrade.db.repo_journal import BatchStatRepository, RunRepository, StrategyVersionRepository
 from autotrade.db.repo_market import CandleRepository, SignalRepository
 from autotrade.db.repo_system import AuditLogRepository, SystemStateRepository
 from autotrade.db.repo_trading import (
@@ -25,6 +26,9 @@ class Repositories:
     daily_summary: DailySummaryRepository
     audit_log: AuditLogRepository
     system_state: SystemStateRepository
+    strategy_versions: StrategyVersionRepository
+    runs: RunRepository
+    batch_stats: BatchStatRepository
     # Set by DbGuard.wrap(): tells the risk manager whether MongoDB is reachable.
     guard: Any = None
 
@@ -39,4 +43,7 @@ class Repositories:
             daily_summary=DailySummaryRepository(db),
             audit_log=AuditLogRepository(db),
             system_state=SystemStateRepository(db),
+            strategy_versions=StrategyVersionRepository(db),
+            runs=RunRepository(db),
+            batch_stats=BatchStatRepository(db),
         )

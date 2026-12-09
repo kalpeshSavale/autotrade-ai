@@ -46,6 +46,7 @@ from autotrade.engine.diagnostics import BatchDiagnostics
 from autotrade.engine.market_hours import ist_clock
 from autotrade.engine.reporter import EventReporter, rupees
 from autotrade.execution.costs import ChargeBreakdown
+from autotrade.journal.recorder import TradeJournal
 from autotrade.options.contracts import OptionContract, OptionsUniverse, OptionType
 from autotrade.options.executor import OptionPosition, OptionsPaperExecutor
 from autotrade.options.quotes import Quote, parse_message
@@ -117,6 +118,7 @@ class OptionsTrack:
         self._next_kill_check: datetime | None = None
         self.candles_processed = 0
         self.signals_today = 0
+        self.journal = TradeJournal(repos)  # replaced by the runner's (run + strategy version)
 
     # ------------------------------------------------------------ start-up
 
@@ -139,7 +141,8 @@ class OptionsTrack:
                 stop_loss=float(p.stop_loss or 0.05), target=float(p.target or p.avg_price),
                 signal_id=p.signal_id, entry_order_id=p.entry_order_id or "",
                 entry_charges=ChargeBreakdown(**p.details.get("entry_charges", {})),
-                last_price=float(p.last_price or p.avg_price)))
+                last_price=float(p.last_price or p.avg_price),
+                strategy_version_id=p.details.get("strategy_version_id")))
             self.options_by_token.setdefault(contract.token, contract)
             if ist_today(p.opened_at) != ist_today(now):
                 self._close(p.last_price or p.avg_price, p.last_price or p.avg_price, now,
@@ -226,6 +229,7 @@ class OptionsTrack:
                            f"OPTIONS {ist_clock(end)} — {self.future_symbol} close {candle.close:.2f}, "
                            f"{'signal ' + signal.side if signal else 'no signal'}{diag.text()}"
                            f"{self._status_suffix()}", conditions=diag.as_dict())
+        self.journal.batch(OPTIONS_TRACK, end, 1, diag, 1 if signal else 0)
 
         # Opposite EMA cross closes the held option (at the next option tick).
         pos = self.executor.position
@@ -236,7 +240,7 @@ class OptionsTrack:
 
         if signal is None:
             return
-        signal = signal.model_copy(update={"track": OPTIONS_TRACK, "strategy": STRATEGY_NAME})
+        signal = self.journal.stamp(signal.model_copy(update={"strategy": STRATEGY_NAME}), OPTIONS_TRACK)
         self.signals_today += 1
         try:
             self.repos.signals.insert(signal)
@@ -326,6 +330,7 @@ class OptionsTrack:
         at = ensure_utc(q.timestamp)
         self.pending_entry = None
         pos = self.executor.buy_to_open(contract, planned, fill, at, pending.signal, source)
+        self.journal.entered(pending.signal, at, pos.entry_order_id, contract.trading_symbol)
         self.reporter.emit("entry", (
             f"OPTIONS {ist_clock(at)}   ENTRY    PAPER BUY {contract.trading_symbol} x{pos.quantity} "
             f"(1 lot) @ {fill:.2f} [{source}; planned {planned:.2f}, slippage {fill - planned:+.2f}] "
@@ -339,6 +344,7 @@ class OptionsTrack:
     def _skip(self, signal: Signal, reason: str, at: datetime) -> None:
         if self.pending_entry is not None and self.pending_entry.signal.signal_id == signal.signal_id:
             self.pending_entry = None
+        self.journal.skipped(signal, reason, at)
         self.reporter.emit("skipped", f"OPTIONS {ist_clock(at)}   SKIPPED  {signal.side} -> "
                                       f"{'CALL' if signal.side == 'LONG' else 'PUT'} — {reason}",
                            signal_id=signal.signal_id, reason=reason)

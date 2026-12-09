@@ -38,6 +38,7 @@ from autotrade.db.models import Candle, PaperOrder, PaperTrade, Position, Signal
 from autotrade.db.repositories import Repositories
 from autotrade.errors import LiveTradingDisabledError
 from autotrade.execution.costs import ChargeBreakdown, ChargeRates, order_charges
+from autotrade.execution.excursion import PriceRange, excursion, seconds_between, slippage_fields
 from autotrade.execution.fills import (Direction, apply_slippage, candle_exit, entry_action,
                                        exit_action, tick_exit)
 from autotrade.risk.risk_manager import AccountSnapshot, RiskManager
@@ -66,10 +67,25 @@ class OpenPaperPosition(BaseModel):
     target: float
     last_price: float
     entry_charges: ChargeBreakdown
+    # --- trade journal ---
+    planned_entry_price: float | None = None  # market price before slippage
+    strategy_version_id: str | None = None
+    high_seen: float | None = None  # highest / lowest price seen while open (MFE/MAE)
+    low_seen: float | None = None
+    excursion_partial: bool = False  # True if reloaded after a restart (earlier prices unseen)
 
     def unrealised_pnl(self) -> float:
         move = self.last_price - self.entry_price
         return (move if self.direction == "LONG" else -move) * self.quantity
+
+    def see(self, *prices: float | None) -> None:
+        """Remember the price range while open (for MFE/MAE)."""
+        seen = self.price_range()
+        seen.add(*prices)
+        self.high_seen, self.low_seen = seen.high, seen.low
+
+    def price_range(self) -> PriceRange:
+        return PriceRange.starting_at(self.entry_price, self.high_seen, self.low_seen)
 
 
 class PaperExecutor:
@@ -97,6 +113,7 @@ class PaperExecutor:
         self.trades_today = 0
         self.realised_pnl_today = 0.0
         self.listener = listener
+        self.run_id: str | None = None  # set by the trade journal; saved on every trade
 
     # ------------------------------------------------------------ public API
 
@@ -148,6 +165,8 @@ class PaperExecutor:
                               candle.open, candle.high, candle.low)
             if hit is not None:
                 closed.append(self._exit(position, hit.price, hit.reason, now=end))
+            else:
+                position.see(candle.high, candle.low)  # held through the whole candle
 
         self._mark(symbol, candle.close)
         closed += self._enforce_global_exits(end, include_square_off=False)
@@ -203,6 +222,7 @@ class PaperExecutor:
         """Put back an open position that was rebuilt from MongoDB after a restart."""
         if position.symbol in self._open:
             raise ValueError(f"{position.symbol} already has an open paper position")
+        position.excursion_partial = True  # prices before the restart were not seen
         self._open[position.symbol] = position
 
     def close_position(self, symbol: str, price: float, reason: str, at: datetime) -> PaperTrade:
@@ -228,7 +248,9 @@ class PaperExecutor:
 
     def _mark(self, symbol: str, price: float) -> None:
         if symbol in self._open:
-            self._open[symbol].last_price = price
+            position = self._open[symbol]
+            position.last_price = price
+            position.see(price)
 
     def _enforce_global_exits(self, now: datetime, include_square_off: bool) -> list[PaperTrade]:
         account = self.account_snapshot()
@@ -284,7 +306,9 @@ class PaperExecutor:
             entry_order_id=order.paper_order_id, signal_id=signal.signal_id,
             entry_time=now, entry_price=fill, stop_loss=size.stop_loss, target=size.target,
             last_price=reference_price, entry_charges=charges,
+            planned_entry_price=reference_price, strategy_version_id=signal.strategy_version_id,
         )
+        position.see(reference_price)
         self._open[signal.symbol] = position
         self.trades_today += 1
         self.repos.positions.upsert(Position(
@@ -299,6 +323,19 @@ class PaperExecutor:
         logger.info("PAPER %s %s x%d @ %.2f (SL %.2f, target %.2f)", direction, signal.symbol,
                     size.quantity, fill, size.stop_loss, size.target)
         self._notify("entry", position=position, signal=signal)
+
+    def _journal_fields(self, pos: OpenPaperPosition, planned_exit: float, fill: float,
+                        now: datetime) -> dict[str, Any]:
+        """References, time in trade, MFE/MAE and slippage for the PaperTrade."""
+        pos.see(planned_exit)
+        return {
+            "run_id": self.run_id, "strategy_version_id": pos.strategy_version_id,
+            "time_in_trade_sec": seconds_between(pos.entry_time, now),
+            **excursion(pos.direction, pos.entry_price, pos.price_range(), pos.quantity),
+            **slippage_fields(pos.direction, pos.quantity, pos.planned_entry_price, pos.entry_price,
+                              planned_exit, fill),
+            "excursion_partial": pos.excursion_partial,
+        }
 
     def _exit(self, pos: OpenPaperPosition, reference_price: float, reason: str,
               now: datetime) -> PaperTrade:
@@ -324,6 +361,7 @@ class PaperExecutor:
             exit_time=now, exit_price=fill, exit_reason=reason,
             stop_loss=pos.stop_loss, target=pos.target, gross_pnl=gross,
             charges=charges_total, charges_breakdown=all_charges.rounded(), net_pnl=net,
+            **self._journal_fields(pos, reference_price, fill, now),
         ))
         del self._open[pos.symbol]
         self.realised_pnl_today += net

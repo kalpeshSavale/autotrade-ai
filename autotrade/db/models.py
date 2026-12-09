@@ -30,6 +30,7 @@ def _now() -> datetime:
 
 
 Side = Literal["BUY", "SELL"]
+SignalOutcome = Literal["PENDING", "ENTERED", "SKIPPED"]
 
 # Which paper track a record belongs to. Records saved before tracks existed
 # have no "track" field and count as equity.
@@ -79,6 +80,15 @@ class Signal(BaseModel):
     indicators: dict[str, float] = Field(default_factory=dict)
     created_at: UtcDatetime = Field(default_factory=_now)
     track: Track = EQUITY_TRACK
+    # --- trade journal (missing on records saved before the journal existed) ---
+    run_id: str | None = None
+    strategy_version_id: str | None = None
+    outcome: SignalOutcome | None = None  # PENDING until it is ENTERED or SKIPPED
+    skip_reason: str | None = None  # the exact reason text shown on the console
+    skip_code: str | None = None  # short category, e.g. TIME_WINDOW, MAX_POSITIONS
+    outcome_at: UtcDatetime | None = None
+    entry_order_id: str | None = None  # the paper ENTRY order, if ENTERED
+    entered_symbol: str | None = None  # what was bought (options: the option contract)
 
 
 class PaperOrder(BaseModel):
@@ -130,6 +140,89 @@ class PaperTrade(BaseModel):
     mode: Literal["paper"] = "paper"
     track: Track = EQUITY_TRACK
     details: dict[str, Any] = Field(default_factory=dict)
+    # --- trade journal (missing on records saved before the journal existed) ---
+    run_id: str | None = None
+    strategy_version_id: str | None = None
+    time_in_trade_sec: float | None = None
+    # Planned = market price before slippage; actual = entry_price / exit_price.
+    planned_entry_price: float | None = None
+    planned_exit_price: float | None = None
+    entry_slippage: float | None = None  # actual - planned, per share/unit
+    exit_slippage: float | None = None  # actual - planned, per share/unit
+    slippage_cost: float | None = None  # rupees lost to slippage on both fills (>0 = cost)
+    # MFE / MAE: the best and worst price move while the trade was open, both
+    # as positive sizes (MAE 0.8% = the price went 0.8% against the trade at worst).
+    best_price: float | None = None
+    worst_price: float | None = None
+    mfe_pct: float | None = None
+    mfe_rupees: float | None = None
+    mae_pct: float | None = None
+    mae_rupees: float | None = None
+    excursion_partial: bool | None = None  # True: prices before a restart were not seen
+
+
+class StrategyVersion(BaseModel):
+    """One unique strategy configuration. Same parameters -> same id (a hash)."""
+
+    strategy_version_id: str  # "SV-" + hash of strategy name + parameters
+    params_hash: str
+    strategy: str
+    track: str
+    params: dict[str, Any]
+    code_version: str | None = None  # git commit when first seen
+    code_versions: list[str] = Field(default_factory=list)  # every commit that ran it
+    first_seen_at: UtcDatetime = Field(default_factory=_now)
+    last_seen_at: UtcDatetime = Field(default_factory=_now)
+
+
+class RunStart(BaseModel):
+    """One start of the trader during a trading day (the first start, then restarts)."""
+
+    started_at: UtcDatetime
+    pid: int | None = None
+    code_version: str | None = None
+    strategy_version_ids: dict[str, str] = Field(default_factory=dict)
+    stopped_at: UtcDatetime | None = None
+    end_reason: str | None = None  # None = no clean stop was recorded (e.g. killed)
+    ended_with_error: bool | None = None
+
+
+class TradingRun(BaseModel):
+    """One trading day of the paper trader, including every restart."""
+
+    run_id: str  # "RUN-YYYY-MM-DD"
+    trade_date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")
+    started_at: UtcDatetime
+    stopped_at: UtcDatetime | None = None
+    restarts: int = 0
+    starts: list[RunStart] = Field(default_factory=list)
+    strategy_version_ids: dict[str, str] = Field(default_factory=dict)  # track -> latest version
+    risk_settings: dict[str, Any] = Field(default_factory=dict)  # effective values, no secrets
+    symbols: list[str] = Field(default_factory=list)
+    warmup_failed: list[str] = Field(default_factory=list)
+    warmup_still_failing: list[str] = Field(default_factory=list)  # at the last stop
+    tracks: dict[str, dict[str, Any]] = Field(default_factory=dict)  # per-track extras
+    end_reason: str | None = None
+    ended_with_error: bool | None = None
+    mode: Literal["paper"] = "paper"
+
+
+class BatchStat(BaseModel):
+    """Diagnostic counts for one 5-minute candle batch of one track."""
+
+    track: str
+    candle_end: UtcDatetime  # batch time, e.g. 10:35 for the 10:30-10:35 candles
+    trade_date: str
+    run_id: str | None = None
+    strategy_version_id: str | None = None
+    candles: int = 0
+    evaluated: int = 0  # symbols with enough history to check the rules
+    not_ready: int = 0
+    conditions: dict[str, int] = Field(default_factory=dict)  # cross, above_vwap, rsi_ok, ...
+    signals: int = 0
+    entered: int = 0
+    skipped: int = 0
+    updated_at: UtcDatetime = Field(default_factory=_now)
 
 
 class Position(BaseModel):

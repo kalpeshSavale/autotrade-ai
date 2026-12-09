@@ -30,6 +30,7 @@ from autotrade.db.models import OPTIONS_TRACK, PaperOrder, PaperTrade, Position,
 from autotrade.db.repositories import Repositories
 from autotrade.errors import LiveTradingDisabledError
 from autotrade.execution.costs import ChargeBreakdown, ChargeRates, order_charges
+from autotrade.execution.excursion import PriceRange, excursion, seconds_between, slippage_fields
 from autotrade.options.contracts import OptionContract
 from autotrade.timeutils import IST, UTC, ensure_utc, ist_today
 
@@ -70,10 +71,23 @@ class OptionPosition(BaseModel):
     entry_order_id: str
     entry_charges: ChargeBreakdown
     last_price: float
+    # --- trade journal ---
+    strategy_version_id: str | None = None
+    high_seen: float | None = None  # premium range while open (MFE/MAE)
+    low_seen: float | None = None
+    excursion_partial: bool = False  # True if reloaded after a restart
 
     def unrealised_pnl(self) -> float:
         """Rupees, after the entry charges already paid."""
         return (self.last_price - self.entry_price) * self.quantity - self.entry_charges.total
+
+    def see(self, *prices: float | None) -> None:
+        seen = self.price_range()
+        seen.add(*prices)
+        self.high_seen, self.low_seen = seen.high, seen.low
+
+    def price_range(self) -> PriceRange:
+        return PriceRange.starting_at(self.entry_price, self.high_seen, self.low_seen)
 
 
 class OptionsPaperExecutor:
@@ -89,6 +103,7 @@ class OptionsPaperExecutor:
         self.trades_today = 0
         self.realised_pnl_today = 0.0
         self._day: date | None = None
+        self.run_id: str | None = None  # set by the trade journal; saved on every trade
 
     # ------------------------------------------------------------ the only two order actions
 
@@ -116,7 +131,9 @@ class OptionsPaperExecutor:
             contract=contract, quantity=quantity, entry_time=at, entry_price=fill_price,
             planned_entry_price=planned_price, stop_loss=stop_loss, target=target,
             signal_id=signal.signal_id if signal else None, entry_order_id=order.paper_order_id,
-            entry_charges=charges, last_price=planned_price)
+            entry_charges=charges, last_price=planned_price,
+            strategy_version_id=signal.strategy_version_id if signal else None)
+        self.position.see(planned_price)
         self.trades_today += 1
         self._save_position(status="OPEN")
         return self.position
@@ -147,6 +164,12 @@ class OptionsPaperExecutor:
             target=pos.target, gross_pnl=gross, charges=charges_total,
             charges_breakdown=all_charges.rounded(), net_pnl=round(gross - charges_total, 2),
             track=OPTIONS_TRACK, details=self._contract_details(pos.contract),
+            run_id=self.run_id, strategy_version_id=pos.strategy_version_id,
+            time_in_trade_sec=seconds_between(pos.entry_time, at),
+            excursion_partial=pos.excursion_partial,
+            **self._excursion(pos, planned_price),
+            **slippage_fields("LONG", pos.quantity, pos.planned_entry_price, pos.entry_price,
+                              planned_price, fill_price),
         )
         self.repos.paper_trades.insert(trade)
         pos.last_price = planned_price
@@ -160,6 +183,12 @@ class OptionsPaperExecutor:
     def mark_price(self, price: float) -> None:
         if self.position is not None and price > 0:
             self.position.last_price = price
+            self.position.see(price)
+
+    @staticmethod
+    def _excursion(pos: OptionPosition, planned_exit: float) -> dict[str, float]:
+        pos.see(planned_exit)
+        return excursion("LONG", pos.entry_price, pos.price_range(), pos.quantity)
 
     def daily_pnl(self) -> float:
         """Today's booked P&L + open position (both after charges paid so far)."""
@@ -183,6 +212,7 @@ class OptionsPaperExecutor:
     def restore(self, position: OptionPosition) -> None:
         if self.position is not None:
             raise OptionsOrderLockError("Order lock: a position is already held")
+        position.excursion_partial = True  # prices before the restart were not seen
         self.position = position
 
     # ------------------------------------------------------------ internals
@@ -230,5 +260,6 @@ class OptionsPaperExecutor:
             realized_pnl=realized, status=status, opened_at=pos.entry_time, track=OPTIONS_TRACK,
             details={**self._contract_details(pos.contract), "contract": pos.contract.model_dump(mode="json"),
                      "planned_entry_price": pos.planned_entry_price,
+                     "strategy_version_id": pos.strategy_version_id,
                      "entry_charges": pos.entry_charges.model_dump()},
         ))

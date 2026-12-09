@@ -75,7 +75,20 @@ def _rebuild(executor: PaperExecutor, order: PaperOrder, position: Position | No
         entry_order_id=order.paper_order_id, signal_id=order.signal_id,
         entry_time=order.filled_at, entry_price=fill, stop_loss=stop_loss, target=target,
         last_price=last, entry_charges=order_charges(order.side, order.quantity, fill, executor.rates),
+        planned_entry_price=order.reference_price,
+        strategy_version_id=_signal_version(executor, order.signal_id),
     )
+
+
+def _signal_version(executor: PaperExecutor, signal_id: str | None) -> str | None:
+    """The strategy version of the signal that opened a reloaded position (journal)."""
+    if not signal_id:
+        return None
+    try:
+        signal = executor.repos.signals.get(signal_id)
+    except Exception:  # MongoDB trouble: the reference is just left empty
+        return None
+    return signal.strategy_version_id if signal else None
 
 
 def recover_state(executor: PaperExecutor, repos: Repositories, now: datetime) -> RecoveryReport:

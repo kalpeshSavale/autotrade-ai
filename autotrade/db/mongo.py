@@ -24,6 +24,10 @@ POSITIONS = "positions"
 DAILY_SUMMARY = "daily_summary"
 AUDIT_LOG = "audit_log"
 SYSTEM_STATE = "system_state"
+# Trade journal
+STRATEGY_VERSIONS = "strategy_versions"
+RUNS = "runs"
+BATCH_STATS = "batch_stats"
 
 CLIENT_OPTIONS: dict[str, Any] = {
     "appname": "autotrade-ai",
@@ -46,16 +50,40 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict[str, Any]]] = [
      {"unique": True, "name": "uniq_symbol_interval_timestamp"}),
     (SIGNALS, [("signal_id", ASCENDING)], {"unique": True, "name": "uniq_signal_id"}),
     (SIGNALS, [("symbol", ASCENDING), ("timestamp", DESCENDING)], {"name": "symbol_time"}),
+    (SIGNALS, [("timestamp", DESCENDING)], {"name": "time"}),
+    (SIGNALS, [("track", ASCENDING), ("timestamp", DESCENDING)], {"name": "track_time"}),
+    (SIGNALS, [("strategy_version_id", ASCENDING), ("timestamp", DESCENDING)], {"name": "version_time"}),
+    (SIGNALS, [("outcome", ASCENDING), ("timestamp", DESCENDING)], {"name": "outcome_time"}),
+    (SIGNALS, [("run_id", ASCENDING)], {"name": "run"}),
     (PAPER_ORDERS, [("paper_order_id", ASCENDING)], {"unique": True, "name": "uniq_order_id"}),
     (PAPER_ORDERS, [("status", ASCENDING), ("created_at", DESCENDING)], {"name": "status_time"}),
     (PAPER_TRADES, [("trade_id", ASCENDING)], {"unique": True, "name": "uniq_trade_id"}),
     (PAPER_TRADES, [("symbol", ASCENDING), ("exit_time", DESCENDING)], {"name": "symbol_exit_time"}),
     (PAPER_TRADES, [("exit_time", DESCENDING)], {"name": "exit_time"}),
+    (PAPER_TRADES, [("track", ASCENDING), ("exit_time", DESCENDING)], {"name": "track_exit_time"}),
+    (PAPER_TRADES, [("strategy_version_id", ASCENDING), ("exit_time", DESCENDING)],
+     {"name": "version_exit_time"}),
+    (PAPER_TRADES, [("signal_id", ASCENDING)], {"name": "signal"}),
+    (PAPER_TRADES, [("run_id", ASCENDING)], {"name": "run"}),
     (POSITIONS, [("symbol", ASCENDING)], {"unique": True, "name": "uniq_symbol"}),
     (DAILY_SUMMARY, [("trade_date", ASCENDING)], {"unique": True, "name": "uniq_trade_date"}),
     (AUDIT_LOG, [("timestamp", DESCENDING)], {"name": "time"}),
     (AUDIT_LOG, [("event", ASCENDING), ("timestamp", DESCENDING)], {"name": "event_time"}),
     (SYSTEM_STATE, [("key", ASCENDING)], {"unique": True, "name": "uniq_key"}),
+    (STRATEGY_VERSIONS, [("strategy_version_id", ASCENDING)], {"unique": True, "name": "uniq_version_id"}),
+    (STRATEGY_VERSIONS, [("strategy", ASCENDING), ("first_seen_at", DESCENDING)], {"name": "strategy_time"}),
+    (STRATEGY_VERSIONS, [("track", ASCENDING), ("first_seen_at", DESCENDING)], {"name": "track_time"}),
+    (RUNS, [("run_id", ASCENDING)], {"unique": True, "name": "uniq_run_id"}),
+    (RUNS, [("trade_date", DESCENDING)], {"name": "trade_date"}),
+    (RUNS, [("strategy_version_ids.equity_a", ASCENDING), ("trade_date", DESCENDING)],
+     {"name": "equity_version_date"}),
+    (RUNS, [("strategy_version_ids.options_c", ASCENDING), ("trade_date", DESCENDING)],
+     {"name": "options_version_date"}),
+    (BATCH_STATS, [("track", ASCENDING), ("candle_end", ASCENDING)], {"unique": True, "name": "uniq_track_batch"}),
+    (BATCH_STATS, [("trade_date", ASCENDING), ("track", ASCENDING)], {"name": "date_track"}),
+    (BATCH_STATS, [("candle_end", DESCENDING), ("track", ASCENDING)], {"name": "time_track"}),
+    (BATCH_STATS, [("run_id", ASCENDING)], {"name": "run"}),
+    (BATCH_STATS, [("strategy_version_id", ASCENDING), ("candle_end", DESCENDING)], {"name": "version_time"}),
 ]
 
 

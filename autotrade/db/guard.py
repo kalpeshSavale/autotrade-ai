@@ -44,12 +44,12 @@ logger = logging.getLogger(__name__)
 OUTAGE_ERRORS: tuple[type[BaseException], ...] = (ConnectionFailure, ExecutionTimeout)
 
 WRITE_METHODS = frozenset({"insert", "upsert", "upsert_many", "upsert_dataframe", "set", "log",
-                           "update_status"})
+                           "update_status", "set_outcome"})
 # What a queued write returns instead of the database's answer.
 _RETURNS_FIRST_ARG = frozenset({"insert", "upsert"})
 _RETURNS_ZERO = frozenset({"upsert_many", "upsert_dataframe"})
 # Writes that may be dropped if the queue is full (never orders/trades/positions).
-LOW_PRIORITY = frozenset({"audit_log", "candles", "signals"})
+LOW_PRIORITY = frozenset({"audit_log", "candles", "signals", "batch_stats"})
 
 StatusListener = Callable[[str, dict[str, Any]], None]
 

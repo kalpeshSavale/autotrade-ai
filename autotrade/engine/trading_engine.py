@@ -36,13 +36,14 @@ from autotrade.config import Settings
 from autotrade.data.candle_aggregator import QuoteTick
 from autotrade.data.candles import CANDLE_COLUMNS, empty_candle_frame
 from autotrade.db.guard import DatabaseUnavailable
-from autotrade.db.models import Candle, DailySummary
+from autotrade.db.models import EQUITY_TRACK, Candle, DailySummary
 from autotrade.db.repositories import Repositories
 from autotrade.engine.diagnostics import BatchDiagnostics
 from autotrade.engine.market_hours import ist_datetime
 from autotrade.engine.reporter import EventReporter, plural
 from autotrade.engine.state_recovery import RecoveryReport, recover_state
 from autotrade.execution.paper_executor import PaperExecutor
+from autotrade.journal.recorder import TradeJournal
 from autotrade.strategy.base import Strategy
 from autotrade.timeutils import ensure_utc, ist_today
 
@@ -77,6 +78,9 @@ class TradingEngine:
         self._last_tick: dict[str, QuoteTick] = {}
         self.candles_processed = 0
         self.signals_today = 0
+        # Trade journal: every signal's outcome and per-batch stats. The runner
+        # replaces this with one that knows the run and strategy version.
+        self.journal = TradeJournal(repos)
         executor.listener = self._on_execution_event
 
     # ------------------------------------------------------------ start-up
@@ -224,15 +228,16 @@ class TradingEngine:
                         candle.symbol, self._history[candle.symbol], now=end)
                     diagnostics.add(flags)
                     if signal is not None:
-                        signals.append(signal)
+                        signals.append(self.journal.stamp(signal, EQUITY_TRACK))
 
             # 3. Open paper positions.
             for signal in signals:
                 self.repos.signals.insert(signal)
                 self.reporter.signal(signal)
                 if not ex.submit_signal(signal):
-                    self.reporter.skipped(signal, "already have an open position or a pending "
-                                          "entry in this symbol", at=end)
+                    why = "already have an open position or a pending entry in this symbol"
+                    self.reporter.skipped(signal, why, at=end)
+                    self.journal.skipped(signal, why, end)
                     continue
                 tick = self._last_tick.get(signal.symbol)
                 if tick is not None and tick.timestamp >= end:
@@ -243,6 +248,7 @@ class TradingEngine:
             self.reporter.end_batch(end, len(candles), len(signals), extra,
                                     open_positions=sorted(ex.open_positions),
                                     conditions=diagnostics.as_dict())
+            self.journal.batch(EQUITY_TRACK, end, len(candles), diagnostics, len(signals))
         return len(signals)
 
     def _status_suffix(self, count: int) -> str:
@@ -260,9 +266,14 @@ class TradingEngine:
     def _on_execution_event(self, kind: str, data: dict[str, Any]) -> None:
         r = self.reporter
         if kind == "entry":
-            r.entry(data["position"])
+            position = data["position"]
+            r.entry(position)
+            if data.get("signal") is not None:
+                self.journal.entered(data["signal"], position.entry_time, position.entry_order_id,
+                                     position.symbol)
         elif kind == "skipped":
             r.skipped(data["signal"], data["reason"], at=data["at"])
+            self.journal.skipped(data["signal"], data["reason"], data["at"])
         elif kind == "exit":
             trade = data["trade"]
             r.exit(trade)
