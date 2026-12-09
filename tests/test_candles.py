@@ -75,7 +75,8 @@ def test_retries_then_succeeds_with_backoff() -> None:
     frame = fetcher.fetch(RELIANCE, START, END)
     assert len(frame) == 2
     assert client.getCandleData.call_count == 3
-    assert sleeps == [1.0, 2.0]
+    # The 2nd failure says "exceeding access rate": that waits longer (5 s x 2) than a plain error.
+    assert sleeps == [1.0, 10.0]
     assert limiter.calls == 3  # every attempt is rate limited
 
 

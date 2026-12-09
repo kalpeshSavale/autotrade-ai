@@ -14,6 +14,7 @@ from pydantic import SecretStr
 
 from autotrade.broker.readonly_gateway import ReadOnlyGateway
 from autotrade.config import Settings
+from autotrade.log_redaction import register_secrets
 from autotrade.setup_check import missing_keys, redact
 
 
@@ -64,6 +65,8 @@ def login(
     data = response.get("data") or {}
     jwt = data.get("jwtToken")
     feed = gateway.get_feed_token() or data.get("feedToken")
+    # From now on these tokens are masked in every log line and console message.
+    register_secrets(jwt, feed, data.get("refreshToken"))
     if not jwt or not feed:
         raise LoginError("Login response had no jwtToken/feedToken")
     return BrokerSession(gateway=gateway, client_code=settings.angel_client_code,

@@ -1,7 +1,8 @@
 """Read-only historical candle download via ReadOnlyGateway.
 
-* Rate limited (default: at most 3 requests per second).
-* Retries failed requests with increasing waits (1s, 2s, 4s, ...).
+* Rate limited per second AND per minute (default: 2/second, 90/minute).
+* Retries failed requests with increasing waits (1s, 2s, 4s, ...); when Angel
+  One says "exceeding access rate" the waits are longer (5s, 10s, 20s, ...).
 * Long date ranges are split into chunks Angel One accepts.
 * Returns a pandas DataFrame with timestamps in UTC.
 """
@@ -16,7 +17,7 @@ from typing import Any, Callable
 import pandas as pd
 
 from autotrade.broker.instruments import Instrument
-from autotrade.broker.rate_limiter import RateLimiter
+from autotrade.broker.rate_limiter import MultiWindowRateLimiter, RateLimiter
 from autotrade.broker.readonly_gateway import ReadOnlyGateway
 from autotrade.errors import LiveTradingDisabledError
 from autotrade.timeutils import IST, ensure_utc
@@ -38,8 +39,24 @@ MAX_DAYS_PER_REQUEST = {
 ANGEL_TIME_FORMAT = "%Y-%m-%d %H:%M"  # Angel expects IST in this format
 
 
+DEFAULT_PER_SECOND = 2
+DEFAULT_PER_MINUTE = 90
+RATE_LIMIT_BACKOFF_SECONDS = 5.0
+
+
 class CandleFetchError(RuntimeError):
     """Raised when candles could not be fetched after all retries."""
+
+
+def history_rate_limiter(per_second: int = DEFAULT_PER_SECOND,
+                         per_minute: int = DEFAULT_PER_MINUTE) -> MultiWindowRateLimiter:
+    """One limiter for ALL historical-candle requests (warm-up, catch-up, retries)."""
+    return MultiWindowRateLimiter([(per_second, 1.0), (per_minute, 60.0)])
+
+
+def is_rate_limit_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return "access rate" in text or "rate limit" in text or "too many requests" in text
 
 
 def empty_candle_frame() -> pd.DataFrame:
@@ -75,13 +92,13 @@ class CandleFetcher:
     def __init__(
         self,
         gateway: ReadOnlyGateway,
-        rate_limiter: RateLimiter | None = None,
+        rate_limiter: RateLimiter | MultiWindowRateLimiter | None = None,
         max_retries: int = 3,
         backoff_seconds: float = 1.0,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self._gateway = gateway
-        self._limiter = rate_limiter or RateLimiter(max_calls=3, period=1.0)
+        self._limiter = rate_limiter or history_rate_limiter()
         self._max_retries = max_retries
         self._backoff = backoff_seconds
         self._sleep = sleep
@@ -110,6 +127,8 @@ class CandleFetcher:
                         f"Candle fetch failed after {attempts} attempts: {exc}"
                     ) from exc
                 wait = self._backoff * (2 ** (attempt - 1))
+                if is_rate_limit_error(exc):
+                    wait = max(wait, RATE_LIMIT_BACKOFF_SECONDS * (2 ** (attempt - 1)))
                 logger.warning("Candle fetch attempt %d failed (%s); retrying in %.1fs",
                                attempt, exc, wait)
                 self._sleep(wait)

@@ -33,6 +33,7 @@ from typing import Any, Callable
 from pydantic import BaseModel
 
 from autotrade.config import ALLOWED_EXECUTION_MODE, Settings
+from autotrade.db.guard import DatabaseUnavailable
 from autotrade.db.models import Candle, PaperOrder, PaperTrade, Position, Signal
 from autotrade.db.repositories import Repositories
 from autotrade.errors import LiveTradingDisabledError
@@ -86,7 +87,8 @@ class PaperExecutor:
             raise LiveTradingDisabledError("PaperExecutor only runs in paper mode.")
         self.settings = settings
         self.repos = repos
-        self.risk = risk_manager or RiskManager(settings, repos.system_state, repos.audit_log)
+        self.risk = risk_manager or RiskManager(settings, repos.system_state, repos.audit_log,
+                                                db_status=getattr(repos, "guard", None))
         self.rates = ChargeRates.from_settings(settings)
         self.interval = timedelta(minutes=interval_minutes)
         self._pending: dict[str, PendingEntry] = {}
@@ -121,6 +123,7 @@ class PaperExecutor:
             trades_today=self.trades_today,
             realised_pnl_today=self.realised_pnl_today,
             unrealised_pnl=sum(p.unrealised_pnl() for p in self._open.values()),
+            open_exposure=sum(p.quantity * p.entry_price for p in self._open.values()),
         )
 
     def on_candle(self, candle: Candle) -> list[PaperTrade]:
@@ -150,13 +153,24 @@ class PaperExecutor:
         closed += self._enforce_global_exits(end, include_square_off=False)
         return closed
 
-    def on_tick(self, symbol: str, price: float, at: datetime) -> list[PaperTrade]:
-        """Live (tick) mode: one traded price. Returns trades closed."""
+    def on_tick(self, symbol: str, price: float, at: datetime,
+                check_kill_switch: bool = True) -> list[PaperTrade]:
+        """Live (tick) mode: one traded price. Returns trades closed.
+        An open position exits on THIS tick if it reaches its stop-loss or
+        target: at this tick's price (plus slippage) and time.
+        check_kill_switch=False skips the kill-switch read from MongoDB (the live
+        loop checks it every 30 s instead of on every tick); square-off time is
+        always checked."""
         at = ensure_utc(at)
         self._roll_day(at)
         self._mark(symbol, price)
 
-        closed = self._enforce_global_exits(at, include_square_off=True)
+        if check_kill_switch:
+            closed = self._enforce_global_exits(at, include_square_off=True)
+        elif self.risk.is_square_off_time(at):
+            closed = self.square_off_all(at, "SQUARE_OFF")
+        else:
+            closed = []
 
         pending = self._pending.get(symbol)
         if pending is not None and at >= pending.known_at:
@@ -199,7 +213,11 @@ class PaperExecutor:
         """Close every open position at its latest known price; drop pending entries."""
         if self._pending:
             logger.info("Dropping %d pending entries (%s)", len(self._pending), reason)
-            self._pending.clear()
+            dropped, self._pending = list(self._pending.values()), {}
+            why = ("square-off time reached before it could fill" if reason == "SQUARE_OFF"
+                   else f"{reason.replace('_', ' ').lower()} before it could fill")
+            for pending in dropped:
+                self._notify("skipped", signal=pending.signal, reason=why, at=now)
         return [self._exit(p, p.last_price, reason, now) for p in list(self._open.values())]
 
     # ------------------------------------------------------------ internals
@@ -225,11 +243,18 @@ class PaperExecutor:
         today = ist_today(now)
         if today == self._day:
             return
-        self._day = today
         day_start = datetime.combine(today, time(0, 0), IST).astimezone(UTC)
         day_end = day_start + timedelta(days=1)
-        self.trades_today = self.repos.paper_orders.count_entries_between(day_start, day_end)
-        trades = self.repos.paper_trades.find_between(day_start, day_end - timedelta(microseconds=1))
+        try:
+            trades_today = self.repos.paper_orders.count_entries_between(day_start, day_end)
+            trades = self.repos.paper_trades.find_between(day_start, day_end - timedelta(microseconds=1))
+        except DatabaseUnavailable:
+            # Keep the in-memory counters; try again on the next call. (New entries
+            # are blocked while MongoDB is down, so nothing relies on stale counts.)
+            logger.warning("Could not reload today's counters: MongoDB unavailable")
+            return
+        self._day = today
+        self.trades_today = trades_today
         self.realised_pnl_today = sum(t.net_pnl for t in trades)
 
     def _try_enter(self, pending: PendingEntry, reference_price: float, now: datetime) -> None:

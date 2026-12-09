@@ -1,0 +1,74 @@
+"""The "effective settings" block printed when the paper trader starts.
+
+It shows the values the bot will REALLY use (after reading .env and filling
+in defaults), so a typo in .env is visible at once. It never shows secrets:
+only whether each secret is set.
+
+It also lists names in .env that the bot does not recognise. In the first
+live session CAPITAL=20000 was silently ignored this way; now such a line
+would be printed as a warning (names only, never values).
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from dotenv import dotenv_values
+
+from autotrade.config import ENV_ALIASES, Settings
+
+SECRET_FIELDS = ("angel_api_key", "angel_client_code", "angel_pin", "angel_totp_secret", "mongodb_uri")
+
+
+def known_env_names() -> set[str]:
+    names = {name.upper() for name in Settings.model_fields}
+    for aliases in ENV_ALIASES.values():
+        names.update(a.upper() for a in aliases)
+    return names
+
+
+def unknown_env_keys(env_path: Path = Path(".env")) -> list[str]:
+    """Names in .env that no setting reads (values are never read out or shown)."""
+    if not env_path.exists():
+        return []
+    keys = {k.strip().upper() for k in dotenv_values(env_path).keys() if k}
+    return sorted(keys - known_env_names())
+
+
+def _rupees(value: float) -> str:
+    return f"Rs {value:,.0f}" if float(value).is_integer() else f"Rs {value:,.2f}"
+
+
+def format_settings_summary(settings: Settings, unknown_keys: list[str] | None = None) -> str:
+    s = settings
+    risk_rupees = s.paper_capital * s.risk_per_trade_pct / 100
+    per_position = s.paper_capital / s.max_open_positions
+    loss_limit = s.paper_capital * s.daily_loss_limit_pct / 100
+    present = [name.upper() for name in SECRET_FIELDS if getattr(s, name)]
+    missing = [name.upper() for name in SECRET_FIELDS if not getattr(s, name)]
+    lines = [
+        "EFFECTIVE SETTINGS (from .env + defaults)",
+        f"  Mode               : {s.execution_mode.upper()} (simulation only, no real orders)",
+        f"  Capital            : {_rupees(s.paper_capital)}",
+        f"  Risk per trade     : {s.risk_per_trade_pct:g}% = {_rupees(risk_rupees)}",
+        f"  Stop-loss / target : {s.stop_loss_pct:g}% / {s.target_pct:g}%",
+        f"  Max open positions : {s.max_open_positions} (at most {_rupees(per_position)} each; "
+        f"all together at most {_rupees(s.paper_capital)})",
+        f"  Max trades per day : {s.max_trades_per_day}",
+        f"  Daily loss limit   : {s.daily_loss_limit_pct:g}% = {_rupees(loss_limit)}",
+        f"  Entry window (IST) : {s.entry_start_time:%H:%M}-{s.entry_end_time:%H:%M}, "
+        f"square-off {s.square_off_time:%H:%M}",
+        f"  Short selling      : {'ON' if s.allow_short else 'OFF'}",
+        f"  Paper slippage     : {s.paper_slippage_pct:g}% per fill",
+        f"  Strategy           : EMA {s.strategy_ema_fast}/{s.strategy_ema_slow}, "
+        f"RSI {s.strategy_rsi_period} long {s.strategy_rsi_long_min:g}-{s.strategy_rsi_long_max:g}, "
+        f"volume > {s.strategy_volume_multiplier:g}x avg({s.strategy_volume_avg_period})",
+        f"  History API limit  : {s.history_requests_per_second}/second, "
+        f"{s.history_requests_per_minute}/minute",
+        f"  MongoDB database   : {s.mongodb_db}",
+        f"  Secrets in .env    : {', '.join(present) or 'none'} set"
+        + (f"; MISSING: {', '.join(missing)}" if missing else ""),
+    ]
+    for key in unknown_keys or []:
+        lines.append(f"  WARNING: .env has '{key}', which the bot does not use (check the spelling)")
+    return "\n".join(lines)

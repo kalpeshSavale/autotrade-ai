@@ -76,18 +76,28 @@ def test_entry_waits_for_a_tick_if_none_arrived_after_the_close(repos) -> None:
     assert "ENTRY    PAPER LONG SBIN" in rig.lines[-1]  # printed straight away (not in a batch)
 
 
-def test_exit_on_closed_candle_prints_trade_and_pnl(repos) -> None:
+def test_exit_on_tick_prints_trade_and_pnl(repos) -> None:
     rig = Rig(repos, {("SBIN", ist(10, 0)): "LONG"})
     rig.tick("SBIN", 100.0, ist(10, 5))
     rig.batch(ist(10, 0), ("SBIN", 98, 99.5, 97.5, 99.2))
-    rig.batch(ist(10, 5), ("SBIN", 100, 101.5, 99.9, 101.4))  # high reaches the 101.20 target
+    rig.tick("SBIN", 101.25, ist(10, 7, 12))  # first tick at/above the 101.20 target
 
     trade = repos.paper_trades.collection.find_one({})
-    assert trade["exit_reason"] == "TARGET" and trade["exit_price"] == 101.2
-    assert "EXIT     PAPER SBIN TARGET @ 101.20 — gross Rs +399.60" in rig.text
+    assert trade["exit_reason"] == "TARGET" and trade["exit_price"] == 101.25
+    assert "10:07   EXIT     PAPER SBIN TARGET @ 101.25 — gross Rs +416.25" in rig.text
     assert "P&L today: Rs +" in rig.text and "(1 closed trade, 1 entry)" in rig.text
     summary = repos.daily_summary.get("2026-12-09")
     assert summary.trades_count == 1 and summary.net_pnl == trade["net_pnl"]
+
+
+def test_candle_high_low_still_used_when_no_ticks_covered_the_candle(repos) -> None:
+    """Feed down: no ticks during 10:10-10:15, the candle comes from the history API."""
+    rig = Rig(repos, {("SBIN", ist(10, 0)): "LONG"})
+    rig.tick("SBIN", 100.0, ist(10, 5))
+    rig.batch(ist(10, 0), ("SBIN", 98, 99.5, 97.5, 99.2))
+    rig.batch(ist(10, 10), ("SBIN", 100, 101.5, 99.9, 101.4))  # high reaches the 101.20 target
+    trade = repos.paper_trades.collection.find_one({})
+    assert trade["exit_reason"] == "TARGET" and trade["exit_price"] == 101.2
 
 
 def test_risk_rejection_is_printed_with_reason(repos) -> None:

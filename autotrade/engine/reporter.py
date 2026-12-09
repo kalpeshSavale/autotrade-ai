@@ -17,6 +17,7 @@ from typing import Any, Callable
 from autotrade.db.models import PaperTrade, Signal
 from autotrade.db.repo_system import AuditLogRepository
 from autotrade.engine.market_hours import ist_clock
+from autotrade.log_redaction import redact_text
 from autotrade.execution.paper_executor import OpenPaperPosition
 
 logger = logging.getLogger(__name__)
@@ -49,6 +50,7 @@ class EventReporter:
 
     def emit(self, kind: str, line: str, **details: Any) -> str:
         """Show `line` (now, or after the batch header) and save it to MongoDB."""
+        line = redact_text(line)
         if self._buffer is not None:
             self._buffer.append(line)
         else:
@@ -108,8 +110,32 @@ class EventReporter:
                          reason=trade.exit_reason, price=trade.exit_price,
                          gross_pnl=trade.gross_pnl, charges=trade.charges, net_pnl=trade.net_pnl)
 
-    def pnl(self, net_today: float, closed_today: int, entries_today: int) -> str:
+    def pnl(self, net_today: float, closed_today: int | None, entries_today: int) -> str:
+        closed = ("closed trades: not known while MongoDB is down" if closed_today is None
+                  else plural(closed_today, 'closed trade'))
         line = (f"{INDENT}P&L today: {rupees(net_today, True)} after charges "
-                f"({plural(closed_today, 'closed trade')}, {plural(entries_today, 'entry', 'entries')})")
+                f"({closed}, {plural(entries_today, 'entry', 'entries')})")
         return self.emit("pnl", line, net_pnl=round(net_today, 2), closed_trades=closed_today,
                          entries=entries_today)
+
+    def database_event(self, event: str, info: dict[str, Any]) -> str | None:
+        """Console line for a MongoDB status change (DbGuard listener)."""
+        if event == "down":
+            return self.warning(
+                f"MongoDB unavailable ({info.get('error', '')}). NEW ENTRIES BLOCKED. Open paper "
+                f"positions are still managed in memory (stop-loss, target, square-off). "
+                f"Retrying in {int(info.get('retry_in', 0))}s.", db_status="down")
+        if event == "still_down":
+            return self.warning(
+                f"MongoDB still unavailable (retry {info.get('attempt')}); "
+                f"{info.get('pending', 0)} write(s) waiting in memory; next retry in "
+                f"{int(info.get('retry_in', 0))}s.", db_status="down")
+        if event == "restored":
+            seconds = int(info["down_for"].total_seconds()) if info.get("down_for") else 0
+            dropped = info.get("dropped", 0)
+            extra = f" ({dropped} low-priority log line(s) were dropped)" if dropped else ""
+            return self.info(
+                f"MongoDB reconnected after {seconds // 60}m {seconds % 60}s; saved "
+                f"{info.get('saved', 0)} queued write(s){extra}. New entries allowed again.",
+                db_status="connected")
+        return None

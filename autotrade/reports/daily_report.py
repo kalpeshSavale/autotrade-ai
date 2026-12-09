@@ -6,6 +6,7 @@ Reads only from MongoDB (paper_trades, paper_orders, positions, audit_log).
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
+from typing import Any
 
 from pydantic import BaseModel
 
@@ -85,4 +86,20 @@ def format_daily_report(report: DailyReport) -> str:
     if report.still_open:
         names = ", ".join(p.symbol for p in report.still_open)
         lines.append(f"STILL OPEN    : {names} — start the paper trader to manage/close them.")
+    return "\n".join(lines)
+
+
+def format_memory_summary(executor: Any, day: date, reason: str) -> str:
+    """Short end-of-day summary from the trader's MEMORY, used when MongoDB
+    can't be read for the full report. Run scripts/daily_report.py later."""
+    title = f"PAPER TRADING SUMMARY (from memory) — {day:%A %d %b %Y}"
+    lines = [title, "=" * len(title), f"The full report could not be read from MongoDB: {reason}"]
+    if executor is not None:
+        lines += [
+            f"Entries opened: {executor.trades_today}",
+            f"NET P&L       : Rs {_money(executor.realised_pnl_today)}  (after all charges, closed trades)",
+        ]
+        if executor.open_positions:
+            lines.append(f"STILL OPEN    : {', '.join(sorted(executor.open_positions))}")
+    lines.append(r"When MongoDB is reachable again, run:  .\.venv\Scripts\python.exe scripts\daily_report.py")
     return "\n".join(lines)

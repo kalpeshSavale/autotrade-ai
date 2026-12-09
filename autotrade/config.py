@@ -11,7 +11,7 @@ from datetime import time
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, SecretStr, ValidationInfo, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, ValidationInfo, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ALLOWED_EXECUTION_MODE = "paper"
@@ -23,7 +23,15 @@ RISK_AND_COST_FIELDS = (
     "square_off_time", "daily_loss_limit_pct", "paper_slippage_pct",
     "brokerage_pct", "brokerage_max_per_order", "brokerage_min_per_order", "stt_sell_pct", "exchange_txn_pct",
     "sebi_fee_per_crore", "stamp_duty_buy_pct", "gst_pct",
+    "history_requests_per_second", "history_requests_per_minute",
 )
+
+# .env names that are accepted for a setting besides its own name.
+# BUG FIX (first live session): the bot used Rs 1,00,000 because .env said
+# CAPITAL=20000, but the setting was only read from PAPER_CAPITAL. Both work now.
+ENV_ALIASES: dict[str, tuple[str, ...]] = {
+    "paper_capital": ("CAPITAL",),
+}
 
 
 class Settings(BaseSettings):
@@ -64,7 +72,11 @@ class Settings(BaseSettings):
     allow_short: bool = False
 
     # --- Risk management (Phase 4). Percentages are written as 1.0 = 1%. ---
-    paper_capital: float = Field(default=100_000.0, gt=0)  # rupees
+    # Rupees. Read from CAPITAL or PAPER_CAPITAL in .env (CAPITAL wins if both are set).
+    paper_capital: float = Field(
+        default=100_000.0, gt=0,
+        validation_alias=AliasChoices("capital", "paper_capital"),
+    )
     risk_per_trade_pct: float = Field(default=1.0, gt=0, le=100)
     stop_loss_pct: float = Field(default=0.6, gt=0, lt=100)
     target_pct: float = Field(default=1.2, gt=0)
@@ -93,6 +105,10 @@ class Settings(BaseSettings):
     sebi_fee_per_crore: float = Field(default=10.0, ge=0)  # Rs 10 per Rs 1 crore turnover
     stamp_duty_buy_pct: float = Field(default=0.003, ge=0)  # buy side only
     gst_pct: float = Field(default=18.0, ge=0)  # on brokerage + exchange charge + SEBI fee
+
+    # --- Angel One historical-candle API limits (we stay below both) ---
+    history_requests_per_second: int = Field(default=2, ge=1, le=3)
+    history_requests_per_minute: int = Field(default=90, ge=1, le=180)
 
     @model_validator(mode="after")
     def _check_time_order(self) -> "Settings":

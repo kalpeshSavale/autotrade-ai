@@ -6,7 +6,10 @@ Roughly twice a second it:
   2. closes candles whose 5 minutes are over and gives the batch to the
      engine (after fixing partial/missing candles from the history API);
   3. checks the price feed and reconnects if it dropped or went silent;
-  4. every 30 seconds writes a heartbeat to MongoDB and checks the kill switch.
+  4. every 30 seconds writes a heartbeat to MongoDB and checks the kill switch;
+  5. if MongoDB is down, retries the connection (with growing waits) — trading
+     goes on without it: no new entries, open positions still managed;
+  6. hands symbols whose warm-up finished late (background retries) to the engine.
 It stops at 15:30 IST.
 
 Time always comes from a `clock` function, so tests can run a whole trading
@@ -25,6 +28,8 @@ from autotrade.engine.catch_up import GapFiller
 from autotrade.engine.market_hours import ist_clock, market_close_at, market_open_at
 from autotrade.engine.reporter import EventReporter
 from autotrade.engine.trading_engine import TradingEngine
+from autotrade.engine.warmup_retry import WarmupRetrier
+from autotrade.log_redaction import short_error
 from autotrade.timeutils import ensure_utc
 
 logger = logging.getLogger(__name__)
@@ -55,6 +60,7 @@ class LiveSession:
         heartbeat_seconds: float = 30,
         stale_feed_seconds: float = 60,
         reconnect_wait_seconds: tuple[float, float] = (10, 120),
+        warmup_retrier: WarmupRetrier | None = None,
     ) -> None:
         self.engine = engine
         self.aggregator = aggregator
@@ -62,6 +68,8 @@ class LiveSession:
         self.token_to_symbol = token_to_symbol
         self.reporter = reporter
         self.gap_filler = gap_filler
+        self.warmup_retrier = warmup_retrier
+        self.db_guard = getattr(engine.repos, "guard", None)
         self.heartbeat_every = timedelta(seconds=heartbeat_seconds)
         self.stale_after = timedelta(seconds=stale_feed_seconds)
         self.wait_min, self.wait_max = (timedelta(seconds=s) for s in reconnect_wait_seconds)
@@ -114,6 +122,10 @@ class LiveSession:
 
     def step(self, now: datetime) -> None:
         now = ensure_utc(now)
+        if self.db_guard is not None:
+            self.db_guard.maybe_reconnect()
+        if self.warmup_retrier is not None:
+            self.warmup_retrier.apply_ready(self.engine, self.reporter)
         closed = self.aggregator.close_due(now)
         if closed:
             if self.gap_filler is not None:
@@ -147,11 +159,17 @@ class LiveSession:
             "open_positions": sorted(ex.open_positions),
             "trades_today": ex.trades_today,
             "realised_pnl_today": round(ex.realised_pnl_today, 2),
+            "db_status": "connected",
         }
+        if self.db_guard is not None:
+            value.update(self.db_guard.status_info())
+        if self.warmup_retrier is not None:
+            value["warmup_pending"] = self.warmup_retrier.pending
         try:
+            # If MongoDB is down this is queued (only the newest heartbeat is kept).
             self.engine.repos.system_state.set(HEARTBEAT_KEY, value)
         except Exception as exc:  # a MongoDB hiccup must not stop the trader
-            logger.warning("Heartbeat write failed: %s", exc)
+            logger.warning("Heartbeat write failed: %s", short_error(exc))
         return value
 
     # ------------------------------------------------------------ feed watchdog

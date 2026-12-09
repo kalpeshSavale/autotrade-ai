@@ -74,28 +74,55 @@ class EmaVwapRsiConfig(BaseModel):
                    self.volume_avg_period + 1)
 
 
-def evaluate_rules(ind: pd.DataFrame, cfg: EmaVwapRsiConfig) -> pd.Series:
-    """Given candles WITH indicator columns, return a Series with "LONG",
-    "SHORT" or None for each row. Uses only the current and previous row."""
+def rule_conditions(ind: pd.DataFrame, cfg: EmaVwapRsiConfig) -> pd.DataFrame:
+    """Each entry condition as its own True/False column (one row per candle).
+    Uses only the current and previous row."""
     prev_fast, prev_slow = ind["ema_fast"].shift(1), ind["ema_slow"].shift(1)
-    cross_up = (ind["ema_fast"] > ind["ema_slow"]) & (prev_fast <= prev_slow)
-    cross_down = (ind["ema_fast"] < ind["ema_slow"]) & (prev_fast >= prev_slow)
-    volume_ok = ind["volume"] > cfg.volume_multiplier * ind["volume_avg"]
-
-    long_ok = (cross_up & (ind["close"] > ind["vwap"])
-               & ind["rsi"].between(cfg.rsi_long_min, cfg.rsi_long_max) & volume_ok)
-    short_ok = (cross_down & (ind["close"] < ind["vwap"])
-                & ind["rsi"].between(cfg.rsi_short_min, cfg.rsi_short_max) & volume_ok)
-
     warmed_up = pd.Series(np.arange(len(ind)) >= cfg.required_bars - 1, index=ind.index)
     has_values = ind[["ema_fast", "ema_slow", "vwap", "rsi", "volume_avg"]].notna().all(axis=1)
     has_values &= prev_fast.notna() & prev_slow.notna()
-    ready = warmed_up & has_values
+    return pd.DataFrame({
+        "cross_up": (ind["ema_fast"] > ind["ema_slow"]) & (prev_fast <= prev_slow),
+        "cross_down": (ind["ema_fast"] < ind["ema_slow"]) & (prev_fast >= prev_slow),
+        "above_vwap": ind["close"] > ind["vwap"],
+        "below_vwap": ind["close"] < ind["vwap"],
+        "rsi_long_ok": ind["rsi"].between(cfg.rsi_long_min, cfg.rsi_long_max),
+        "rsi_short_ok": ind["rsi"].between(cfg.rsi_short_min, cfg.rsi_short_max),
+        "volume_ok": ind["volume"] > cfg.volume_multiplier * ind["volume_avg"],
+        "ready": warmed_up & has_values,
+    }, index=ind.index)
 
-    is_long = (ready & long_ok).to_numpy()
-    is_short = (ready & short_ok).to_numpy() & cfg.allow_short
+
+def evaluate_rules(ind: pd.DataFrame, cfg: EmaVwapRsiConfig,
+                   conditions: pd.DataFrame | None = None) -> pd.Series:
+    """Given candles WITH indicator columns, return a Series with "LONG",
+    "SHORT" or None for each row."""
+    c = rule_conditions(ind, cfg) if conditions is None else conditions
+    long_ok = c["cross_up"] & c["above_vwap"] & c["rsi_long_ok"] & c["volume_ok"]
+    short_ok = c["cross_down"] & c["below_vwap"] & c["rsi_short_ok"] & c["volume_ok"]
+    is_long = (c["ready"] & long_ok).to_numpy()
+    is_short = (c["ready"] & short_ok).to_numpy() & cfg.allow_short
     values = np.where(is_long, "LONG", np.where(is_short, "SHORT", None))
     return pd.Series(values, index=ind.index, dtype="object")
+
+
+def condition_flags(row: pd.Series, allow_short: bool) -> dict[str, bool]:
+    """Which conditions were true on one candle (for the per-batch diagnostic line)."""
+    flags = {
+        "ready": bool(row["ready"]),
+        "cross": bool(row["cross_up"]),
+        "above_vwap": bool(row["above_vwap"]),
+        "rsi_ok": bool(row["rsi_long_ok"]),
+        "volume_ok": bool(row["volume_ok"]),
+    }
+    flags["all_four"] = flags["ready"] and all(flags[k] for k in ("cross", "above_vwap", "rsi_ok",
+                                                                    "volume_ok"))
+    if allow_short:
+        flags.update(short_cross=bool(row["cross_down"]), below_vwap=bool(row["below_vwap"]),
+                     short_rsi_ok=bool(row["rsi_short_ok"]))
+        flags["short_all_four"] = flags["ready"] and all(
+            flags[k] for k in ("short_cross", "below_vwap", "short_rsi_ok", "volume_ok"))
+    return flags
 
 
 def describe(row: pd.Series, side: Literal["LONG", "SHORT"]) -> str:
@@ -137,17 +164,33 @@ class EmaVwapRsiStrategy(Strategy):
         cfg = self.config
         ind = add_indicators(candles, cfg.ema_fast, cfg.ema_slow, cfg.rsi_period, cfg.volume_avg_period)
         sides = evaluate_rules(ind, cfg)
+        return [self._signal(symbol, ind.loc[idx], sides[idx]) for idx in sides[sides.notna()].index]
 
-        signals = []
-        for idx in sides[sides.notna()].index:
-            row, side = ind.loc[idx], sides[idx]
-            signals.append(Signal(
-                symbol=symbol,
-                timestamp=pd.Timestamp(row["timestamp"]).to_pydatetime(),
-                strategy=self.name,
-                side=side,
-                price=float(row["close"]),
-                reason=describe(row, side),
-                indicators=indicator_snapshot(row),
-            ))
-        return signals
+    def evaluate_latest(
+        self, symbol: str, candles: pd.DataFrame, now: datetime | None = None
+    ) -> tuple[Signal | None, dict[str, bool] | None]:
+        """Same signal as latest_signal(), plus which conditions were true on the
+        last closed candle. Indicators are computed only once."""
+        closed = closed_candles(candles, now, self.interval_minutes)
+        if closed.empty:
+            return None, None
+        if len(closed) < self.config.required_bars:
+            return None, {"ready": False}
+        cfg = self.config
+        ind = add_indicators(closed, cfg.ema_fast, cfg.ema_slow, cfg.rsi_period, cfg.volume_avg_period)
+        conditions = rule_conditions(ind, cfg)
+        side = evaluate_rules(ind, cfg, conditions).iloc[-1]
+        flags = condition_flags(conditions.iloc[-1], cfg.allow_short)
+        signal = self._signal(symbol, ind.iloc[-1], side) if side is not None else None
+        return signal, flags
+
+    def _signal(self, symbol: str, row: pd.Series, side: Literal["LONG", "SHORT"]) -> Signal:
+        return Signal(
+            symbol=symbol,
+            timestamp=pd.Timestamp(row["timestamp"]).to_pydatetime(),
+            strategy=self.name,
+            side=side,
+            price=float(row["close"]),
+            reason=describe(row, side),
+            indicators=indicator_snapshot(row),
+        )

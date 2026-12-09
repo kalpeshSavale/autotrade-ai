@@ -20,6 +20,7 @@ from autotrade.broker.readonly_gateway import ReadOnlyGateway
 from autotrade.config import Settings
 from autotrade.data.candles import CandleFetcher
 from autotrade.db import mongo
+from autotrade.log_redaction import redact_text
 from autotrade.timeutils import IST, utc_now
 
 Status = Literal["PASS", "FAIL", "SKIP"]
@@ -53,9 +54,10 @@ def _secret_values(settings: Settings | None) -> list[str]:
 
 
 def redact(text: str, settings: Settings | None, limit: int = 160) -> str:
-    """Remove any secret value from `text` and shorten it."""
+    """Remove any secret value (and anything that looks like a token) from `text`, and shorten it."""
     for secret in _secret_values(settings):
         text = text.replace(secret, "***")
+    text = redact_text(text)
     return text if len(text) <= limit else text[: limit - 3] + "..."
 
 

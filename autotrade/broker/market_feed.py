@@ -69,6 +69,9 @@ class MarketFeed:
         ws.on_data = self._on_data
         ws.on_error = partial(self._on_error, ws)
         ws.on_close = partial(self._on_close, ws)
+        # SDK bug: websocket-client calls _on_close(wsapp, code, reason) but the SDK's
+        # method only accepts (wsapp), which printed an "error from callback" at 15:30.
+        ws._on_close = lambda wsapp, *_args: ws.on_close(wsapp)
         self._ws = ws
         self.connects += 1
         self._thread = threading.Thread(target=self._run, args=(ws,), name="market-feed", daemon=True)

@@ -3,8 +3,10 @@
 What happens when a batch of 5-minute candles closes (e.g. at 10:35 for the
 10:30-10:35 candles):
 
-  1. CHECK EXITS   Each open paper position is checked against its candle's
-                   high/low: stop-loss or target hit? (Stop-loss wins if both.)
+  1. CHECK EXITS   LIVE: stop-loss/target are checked on EVERY tick (see
+                   on_tick) and exit at once, at the tick's time and price.
+                   The candle's high/low is only used when no ticks covered
+                   that candle (backtests, or the feed was down).
                    Then kill switches and the 15:15 square-off are checked.
   2. SIGNALS       The strategy looks at each symbol's candle history (warm-up
                    days + today) and may produce a signal on the candle that
@@ -14,8 +16,9 @@ What happens when a batch of 5-minute candles closes (e.g. at 10:35 for the
                    signal candle's own prices). The risk manager may refuse it
                    (time window, limits, kill switch); the reason is printed.
 
-At 15:15 IST everything is squared off. Live ticks in between only update the
-latest prices (and fill an entry that is waiting for its first price).
+At 15:15 IST everything is squared off. Live ticks in between update the
+latest prices, exit open positions at stop-loss/target, and fill an entry
+that is waiting for its first price.
 
 The engine never talks to the broker. It only reads candles/ticks it is given.
 """
@@ -32,8 +35,10 @@ import pandas as pd
 from autotrade.config import Settings
 from autotrade.data.candle_aggregator import QuoteTick
 from autotrade.data.candles import CANDLE_COLUMNS, empty_candle_frame
+from autotrade.db.guard import DatabaseUnavailable
 from autotrade.db.models import Candle, DailySummary
 from autotrade.db.repositories import Repositories
+from autotrade.engine.diagnostics import BatchDiagnostics
 from autotrade.engine.market_hours import ist_datetime
 from autotrade.engine.reporter import EventReporter, plural
 from autotrade.engine.state_recovery import RecoveryReport, recover_state
@@ -110,6 +115,16 @@ class TradingEngine:
         self._history[symbol] = self._tidy(frame)
         return len(self._history[symbol])
 
+    def merge_history(self, symbol: str, frame: pd.DataFrame) -> int:
+        """Add past candles (e.g. a late warm-up) WITHOUT losing live candles we
+        already have. Where both have the same time, `frame` wins."""
+        frame = frame[CANDLE_COLUMNS].copy()
+        frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
+        old = self._history.get(symbol)
+        merged = frame if old is None or old.empty else pd.concat([old, frame], ignore_index=True)
+        self._history[symbol] = self._tidy(merged)
+        return len(self._history[symbol])
+
     def add_history(self, candles: Iterable[Candle]) -> None:
         """Add candles without evaluating signals (used to fill gaps after a restart)."""
         candles = list(candles)
@@ -129,11 +144,22 @@ class TradingEngine:
     # ------------------------------------------------------------ live data
 
     def on_tick(self, tick: QuoteTick) -> None:
-        """Every live price: remember it; fill an entry that is waiting for a price."""
+        """Every live price: remember it; exit an open position whose stop-loss or
+        target is reached (right now, at this tick); fill a waiting entry."""
         self._last_tick[tick.symbol] = tick
-        self.executor.mark_price(tick.symbol, tick.price)
-        if tick.symbol in self.executor.pending_entries:
-            self.executor.on_tick(tick.symbol, tick.price, tick.timestamp)
+        ex = self.executor
+        if tick.symbol in ex.open_positions or tick.symbol in ex.pending_entries:
+            had_positions = bool(ex.open_positions)
+            ex.on_tick(tick.symbol, tick.price, tick.timestamp, check_kill_switch=False)
+            if had_positions and not ex.open_positions and ex.risk.is_square_off_time(tick.timestamp):
+                self.reporter.info(f"{' ' * 8}Square-off {self.settings.square_off_time:%H:%M} IST: "
+                                   f"all paper positions closed")
+
+    def _ticks_covered(self, candle: Candle) -> bool:
+        """True if live ticks for this symbol arrived during/after this candle,
+        so its stop-loss/target were already checked tick by tick."""
+        tick = self._last_tick.get(candle.symbol)
+        return tick is not None and ensure_utc(tick.timestamp) >= candle.timestamp
 
     def on_candle_batch(self, candles: list[Candle], skip_signals: Iterable[str] = ()) -> int:
         """Process closed candles. `skip_signals`: symbols whose candle is
@@ -170,14 +196,17 @@ class TradingEngine:
         ex = self.executor
         self.reporter.begin_batch()
         signals = []
+        diagnostics = BatchDiagnostics()
         try:
             self.repos.candles.upsert_many(candles)
             self._append(candles)
             self.candles_processed += len(candles)
 
             # 1. Exits: stop-loss / target on this candle, then kill switches and square-off.
+            # (Candle high/low only where no ticks covered the candle: backtests,
+            # or the live feed was down and the candle came from the history API.)
             for candle in candles:
-                if candle.symbol in ex.open_positions or candle.symbol in ex.pending_entries:
+                if (candle.symbol in ex.open_positions or candle.symbol in ex.pending_entries)                         and not self._ticks_covered(candle):
                     ex.on_candle(candle)
             square_off = ex.risk.is_square_off_time(end)
             had_positions = bool(ex.open_positions)
@@ -191,8 +220,9 @@ class TradingEngine:
                 for candle in candles:
                     if candle.symbol in skip:
                         continue
-                    signal = self.strategy.latest_signal(candle.symbol, self._history[candle.symbol],
-                                                         now=end)
+                    signal, flags = self.strategy.evaluate_latest(
+                        candle.symbol, self._history[candle.symbol], now=end)
+                    diagnostics.add(flags)
                     if signal is not None:
                         signals.append(signal)
 
@@ -209,9 +239,10 @@ class TradingEngine:
                     ex.on_tick(signal.symbol, tick.price, tick.timestamp)  # first price after close
         finally:
             self.signals_today += len(signals)
-            extra = self._status_suffix(len(candles))
+            extra = diagnostics.text() + self._status_suffix(len(candles))
             self.reporter.end_batch(end, len(candles), len(signals), extra,
-                                    open_positions=sorted(ex.open_positions))
+                                    open_positions=sorted(ex.open_positions),
+                                    conditions=diagnostics.as_dict())
         return len(signals)
 
     def _status_suffix(self, count: int) -> str:
@@ -221,6 +252,9 @@ class TradingEngine:
             parts.append(f"open: {', '.join(sorted(ex.open_positions))}")
         if ex.pending_entries:
             parts.append(f"waiting to fill: {', '.join(sorted(ex.pending_entries))}")
+        guard = getattr(self.repos, "guard", None)
+        if guard is not None and not guard.available:
+            parts.append(guard.describe())
         return f" | {' | '.join(parts)}" if parts else ""
 
     def _on_execution_event(self, kind: str, data: dict[str, Any]) -> None:
@@ -235,11 +269,15 @@ class TradingEngine:
             closed = self._save_daily_summary(trade.exit_time)
             r.pnl(self.executor.realised_pnl_today, closed, self.executor.trades_today)
 
-    def _save_daily_summary(self, at: datetime) -> int:
-        """Update today's row in daily_summary. Returns closed trades today."""
+    def _save_daily_summary(self, at: datetime) -> int | None:
+        """Update today's row in daily_summary. Returns closed trades today
+        (None if MongoDB can't be read right now)."""
         day = ist_today(at)
         start = ist_datetime(day, datetime.min.time())
-        trades = self.repos.paper_trades.find_between(start, start + timedelta(days=1, microseconds=-1))
+        try:
+            trades = self.repos.paper_trades.find_between(start, start + timedelta(days=1, microseconds=-1))
+        except DatabaseUnavailable:
+            return None
         self.repos.daily_summary.upsert(DailySummary(
             trade_date=day.isoformat(), trades_count=len(trades),
             gross_pnl=round(sum(t.gross_pnl for t in trades), 2),

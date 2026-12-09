@@ -1,6 +1,7 @@
 """One place to import every repository from."""
 
 from dataclasses import dataclass
+from typing import Any
 
 from pymongo.database import Database
 
@@ -24,6 +25,8 @@ class Repositories:
     daily_summary: DailySummaryRepository
     audit_log: AuditLogRepository
     system_state: SystemStateRepository
+    # Set by DbGuard.wrap(): tells the risk manager whether MongoDB is reachable.
+    guard: Any = None
 
     @classmethod
     def from_db(cls, db: Database) -> "Repositories":

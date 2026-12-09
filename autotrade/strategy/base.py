@@ -52,3 +52,11 @@ class Strategy(ABC):
         last_ts = ensure_utc(pd.Timestamp(closed["timestamp"].iloc[-1]).to_pydatetime())
         signals = self.generate_signals(symbol, closed, now=None)
         return next((s for s in signals if s.timestamp == last_ts), None)
+
+    def evaluate_latest(
+        self, symbol: str, candles: pd.DataFrame, now: datetime | None = None
+    ) -> tuple[Signal | None, dict[str, bool] | None]:
+        """latest_signal() plus a dict of which entry conditions were true on that
+        candle (for the per-batch diagnostic line). Strategies that don't report
+        their conditions return None for the dict."""
+        return self.latest_signal(symbol, candles, now), None
