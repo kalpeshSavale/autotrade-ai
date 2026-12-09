@@ -47,6 +47,9 @@ class EventReporter:
         self.print_fn = print_fn
         self.event_prefix = event_prefix  # audit_log events: "<prefix>.signal", ...
         self._buffer: list[str] | None = None
+        # Extra receivers of every event, e.g. Telegram alerts:
+        # listener(prefix, kind, line, details). Their errors are logged and ignored.
+        self.listeners: list[Callable[[str, str, str, dict[str, Any]], Any]] = []
 
     # ------------------------------------------------------------ core
 
@@ -63,6 +66,11 @@ class EventReporter:
                 self.audit_log.log(f"{self.event_prefix}.{kind}", message=line, **details)
             except Exception as exc:  # never let a logging problem stop trading
                 logger.warning("Could not save console line to MongoDB: %s", exc)
+        for listener in list(self.listeners):
+            try:
+                listener(self.event_prefix, kind, line, details)
+            except Exception as exc:  # an alert problem must never stop trading
+                logger.warning("Event listener failed: %s", exc)
         return line
 
     def begin_batch(self) -> None:
@@ -102,7 +110,7 @@ class EventReporter:
         return self.emit("entry", line, symbol=position.symbol, direction=position.direction,
                          quantity=position.quantity, price=position.entry_price,
                          stop_loss=position.stop_loss, target=position.target,
-                         entry_order_id=position.entry_order_id)
+                         entry_order_id=position.entry_order_id, at=position.entry_time)
 
     def exit(self, trade: PaperTrade) -> str:
         line = (f"{ist_clock(trade.exit_time)}   EXIT     PAPER {trade.symbol} {trade.exit_reason} "
@@ -110,7 +118,8 @@ class EventReporter:
                 f"charges {rupees(trade.charges)}, net {rupees(trade.net_pnl, True)}")
         return self.emit("exit", line, symbol=trade.symbol, trade_id=trade.trade_id,
                          reason=trade.exit_reason, price=trade.exit_price,
-                         gross_pnl=trade.gross_pnl, charges=trade.charges, net_pnl=trade.net_pnl)
+                         gross_pnl=trade.gross_pnl, charges=trade.charges, net_pnl=trade.net_pnl,
+                         quantity=trade.quantity, at=trade.exit_time)
 
     def pnl(self, net_today: float, closed_today: int | None, entries_today: int) -> str:
         closed = ("closed trades: not known while MongoDB is down" if closed_today is None

@@ -63,6 +63,12 @@ class WarmupRetrier:
         with self._lock:
             return sorted(self._todo)
 
+    def failing(self, min_attempts: int) -> list[str]:
+        """Symbols still not loaded after at least `min_attempts` background retries."""
+        with self._lock:
+            todo = sorted(self._todo)
+        return [s for s in todo if self._attempts.get(s, 0) >= min_attempts]
+
     # ------------------------------------------------------------ background side
 
     def run_once(self) -> int:

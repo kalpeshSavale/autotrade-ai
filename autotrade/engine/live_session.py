@@ -64,6 +64,7 @@ class LiveSession:
         reconnect_wait_seconds: tuple[float, float] = (10, 120),
         warmup_retrier: WarmupRetrier | None = None,
         side_tracks: list[Any] | None = None,
+        watchers: list[Callable[[datetime], Any]] | None = None,
     ) -> None:
         self.engine = engine
         self.aggregator = aggregator
@@ -75,6 +76,9 @@ class LiveSession:
         # Extra paper tracks (the options track) wrapped in IsolatedTrack: they get
         # every message and a step() call, and can never raise into this loop.
         self.side_tracks = list(side_tracks or [])
+        # Called at the end of every step (e.g. the Telegram alert monitor).
+        # They must be quick; their errors are logged and ignored.
+        self.watchers = list(watchers or [])
         self.db_guard = getattr(engine.repos, "guard", None)
         self.heartbeat_every = timedelta(seconds=heartbeat_seconds)
         self.stale_after = timedelta(seconds=stale_feed_seconds)
@@ -150,6 +154,11 @@ class LiveSession:
             self.engine.check_kill_switch(now)
             self.write_heartbeat(now)
             self._next_heartbeat = now + self.heartbeat_every
+        for watcher in self.watchers:
+            try:
+                watcher(now)
+            except Exception as exc:  # alerts must never stop trading
+                logger.warning("Watcher failed: %s", short_error(exc))
 
     # ------------------------------------------------------------ heartbeat
 

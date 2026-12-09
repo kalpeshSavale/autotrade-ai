@@ -32,6 +32,8 @@ MIN_SECRET_LENGTH = 4  # shorter values would mask normal words
 PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # JSON Web Tokens: three base64url parts, the first starting with "eyJ".
     (re.compile(r"eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"), MASK),
+    # Telegram bot tokens: "123456789:AAH..." (also inside api.telegram.org/bot<token>/ URLs).
+    (re.compile(r"(?<![0-9])\d{6,12}:[A-Za-z0-9_-]{30,}"), MASK),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"), r"\1" + MASK),
     # mongodb://user:password@host  ->  mongodb://user:***@host
     (re.compile(r"(mongodb(?:\+srv)?://[^:/@\s]+:)[^@\s]+(@)"), r"\1" + MASK + r"\2"),

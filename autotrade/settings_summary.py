@@ -69,10 +69,22 @@ def format_settings_summary(settings: Settings, unknown_keys: list[str] | None =
         f"  Secrets in .env    : {', '.join(present) or 'none'} set"
         + (f"; MISSING: {', '.join(missing)}" if missing else ""),
     ]
+    lines.append(format_alerts_line(s))
     lines += format_options_summary(s)
     for key in unknown_keys or []:
         lines.append(f"  WARNING: .env has '{key}', which the bot does not use (check the spelling)")
     return "\n".join(lines)
+
+
+def format_alerts_line(settings: Settings) -> str:
+    """Whether Telegram alerts are on. Never shows the token or the chat id."""
+    from autotrade.alerts.telegram import alerts_configured
+
+    if not alerts_configured(settings):
+        return ("  Telegram alerts    : OFF (set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env; "
+                "scripts\\telegram_setup.py helps)")
+    return (f"  Telegram alerts    : ON (bot token and chat id set; entry/exit messages "
+            f"{'ON' if settings.alerts_trades else 'OFF'})")
 
 
 CHARGES_PAGE_HINT = ("Check Angel One's official charges page (angelone.in -> Pricing / "

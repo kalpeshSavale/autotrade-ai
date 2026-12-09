@@ -170,6 +170,11 @@ class RiskManager:
         self._manual_kill_last = active
         return active
 
+    def kill_switch_flags(self, now: datetime) -> tuple[bool, bool]:
+        """(manual switch on, daily loss switch fired today) from memory only:
+        no MongoDB read, so it is safe to call very often (used by alerts)."""
+        return self._manual_kill_last, self._daily_loss_day == ist_today(now)
+
     def set_manual_kill_switch(self, active: bool, reason: str = "", actor: str = "user") -> None:
         self.system_state.set(MANUAL_KILL_SWITCH_KEY, {"active": bool(active), "reason": reason})
         self._audit("manual_kill_switch", actor=actor, active=bool(active), reason=reason)

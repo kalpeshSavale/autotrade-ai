@@ -14,6 +14,8 @@ What it does:
   5. Stream live prices (websocket), build 5-minute candles, and run the
      strategy -> risk manager -> paper executor on every closed candle.
   6. Square off all paper positions at 15:15; stop at 15:30.
+  7. Optional Telegram alerts (start/stop, problems, trades, 15:31 summary).
+     They run in the background and can never slow down or stop trading.
 If MongoDB goes down during the day, the trader keeps running: new entries
 are blocked, open paper positions are still managed (stop-loss, target,
 15:15 square-off), and the connection is retried with growing waits.
@@ -25,12 +27,16 @@ A full log is written to logs\\paper_trader_<date>.log.
 import logging
 import sys
 import time
+from datetime import time as clock_time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import logzero  # noqa: E402
 
+from autotrade.alerts.manager import ATLAS_HINT, AlertManager  # noqa: E402
+from autotrade.alerts.monitor import AlertMonitor, LoopWatchdog  # noqa: E402
+from autotrade.alerts.telegram import create_notifier  # noqa: E402
 from autotrade.broker.instruments import build_nse_equity_map, load_scrip_master  # noqa: E402
 from autotrade.broker.market_feed import MarketFeed  # noqa: E402
 from autotrade.broker.session import LoginError, login  # noqa: E402
@@ -53,7 +59,7 @@ from autotrade.log_redaction import ConsoleFormatter, install_log_redaction, sho
 from autotrade.options.setup import build_options_track  # noqa: E402
 from autotrade.reports.daily_report import (build_daily_report, format_daily_report,  # noqa: E402
                                             format_memory_summary)
-from autotrade.db.models import OPTIONS_TRACK  # noqa: E402
+from autotrade.db.models import EQUITY_TRACK, OPTIONS_TRACK  # noqa: E402
 from autotrade.settings_summary import format_settings_summary, unknown_env_keys  # noqa: E402
 from autotrade.setup_check import redact  # noqa: E402
 from autotrade.strategy.ema_vwap_rsi import EmaVwapRsiStrategy  # noqa: E402
@@ -114,6 +120,36 @@ def final_report(repos: Repositories | None, guard: DbGuard | None, executor: ob
               f"to {path} so nothing is lost.")
 
 
+DAILY_SUMMARY_AT = clock_time(15, 31)
+
+
+def send_daily_summaries(alerts: AlertManager, repos: Repositories | None, pnl: dict[str, float],
+                         tracks: list[str]) -> None:
+    """One Telegram end-of-day summary per track (from MongoDB; from memory if it can't be read)."""
+    today = ist_today()
+    for track in tracks:
+        try:
+            if repos is None:
+                raise RuntimeError("MongoDB was never connected")
+            r = build_daily_report(repos, today, track)
+            alerts.daily_summary(track, len(r.trades), r.wins, r.gross_pnl, r.charges, r.net_pnl)
+        except Exception as exc:
+            logging.getLogger(__name__).warning("Daily summary alert from MongoDB failed: %s",
+                                                short_error(exc))
+            alerts.send("End-of-day summary (from memory; MongoDB could not be read)",
+                        [f"NET P&L today: Rs {pnl.get(track, 0.0):+,.2f}"], track)
+
+
+def wait_until(target_utc: object, max_seconds: float = 120) -> None:
+    """Wait (1-second steps, Ctrl+C stops the wait) until target_utc, at most max_seconds."""
+    deadline = time.monotonic() + max_seconds
+    try:
+        while utc_now() < target_utc and time.monotonic() < deadline:  # type: ignore[operator]
+            time.sleep(1.0)
+    except KeyboardInterrupt:
+        pass
+
+
 def main() -> int:
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
@@ -138,16 +174,36 @@ def main() -> int:
         print("To see today's results run:  .\\.venv\\Scripts\\python.exe scripts\\daily_report.py")
         return 0
 
+    # Telegram alerts (optional). Sending happens in a background thread.
+    notifier = create_notifier(settings)
+    alerts = AlertManager.from_settings(settings, notifier)
+    tracks = [EQUITY_TRACK] + ([OPTIONS_TRACK] if settings.options_track_enabled else [])
+    alerts.started(settings, tracks)
+
+    def database_event(event: str, info: dict) -> None:
+        reporter.database_event(event, info)
+        alerts.database_event(event, info)
+
+    def say_db(line: str) -> None:  # start-up MongoDB wait: console + alert
+        print(line)
+        if line.startswith("WARNING"):
+            alerts.problem("mongodb", "MongoDB unavailable at start-up", [line, ATLAS_HINT])
+        else:
+            alerts.resolved("mongodb")
+
     client = mongo.create_client(settings)
-    session = feed = live = retrier = executor = options = None
+    session = feed = live = retrier = executor = options = monitor = None
+    watchdog: LoopWatchdog | None = None
     repos: Repositories | None = None
     reporter = EventReporter(None)
-    guard = DbGuard(ping=lambda: mongo.ping(client), listener=lambda e, i: reporter.database_event(e, i))
+    reporter.listeners.append(alerts.on_report)
+    guard = DbGuard(ping=lambda: mongo.ping(client), listener=database_event)
     stop_reason = "finished"
+    failed = False
     try:
-        if not wait_for_database(lambda: mongo.ping(client), utc_now, time.sleep, print,
+        if not wait_for_database(lambda: mongo.ping(client), utc_now, time.sleep, say_db,
                                  until=market_close_at(now)):
-            stop_reason = "MongoDB unavailable at start-up"
+            stop_reason, failed = "MongoDB unavailable at start-up", True
             return 1
         db = mongo.get_database(client, settings)
         mongo.ensure_indexes(db)
@@ -202,33 +258,42 @@ def main() -> int:
             try:
                 options = build_options_track(settings, repos, scrip_rows, fetcher, session.gateway,
                                               feed, utc_now())
+                options.reporter.listeners.append(alerts.on_report)
             except Exception as exc:
                 logging.getLogger(__name__).exception("Options track could not start")
                 reporter.warning(f"OPTIONS track could not start ({short_error(exc)}); "
                                  f"the equity track continues without it.")
+                alerts.options_disabled(f"could not start ({short_error(exc)})")
         live = LiveSession(engine, aggregator, feed, {i.token: i.symbol for i in instruments},
                            reporter, gap_filler=GapFiller(fetcher, by_symbol, reporter),
                            warmup_retrier=retrier, side_tracks=[options] if options else [])
         wait_for_market_open(utc_now, time.sleep, reporter,
                              heartbeat=lambda at: live.write_heartbeat(at, "waiting_for_open"))
         aggregator.started_at = utc_now()
+        watchdog = LoopWatchdog(alerts)  # "main loop stuck > 2 minutes" alert
+        monitor = AlertMonitor(alerts, live, options, watchdog)
+        live.watchers.append(monitor)
+        watchdog.start()
         reporter.info("Connecting to the live price feed. One line per 5-minute candle batch follows. "
                       "Press Ctrl+C to stop.")
         stop_reason = live.run(utc_now)
     except KeyboardInterrupt:
         stop_reason = "Ctrl+C pressed"
     except LoginError as exc:
-        stop_reason = "login failed"
+        stop_reason, failed = "login failed", True
+        alerts.login_failed(short_error(exc))
         print(f"LOGIN FAILED: {exc}")
         print("Check your .env values, or run scripts\\check_setup.py")
         return 1
     except Exception as exc:
-        stop_reason = "error"
+        stop_reason, failed = f"error ({short_error(exc)})", True
         logging.getLogger(__name__).exception("Paper trader crashed")
         print(f"ERROR: {redact(f'{type(exc).__name__}: {exc}', settings, limit=300)}")
         print(f"Details are in {log_file}. It is safe to start the trader again.")
         return 1
     finally:
+        if watchdog is not None:
+            watchdog.stop()
         if retrier is not None:
             retrier.stop()
         if feed is not None:
@@ -240,11 +305,37 @@ def main() -> int:
         if repos is not None:
             final_report(repos, guard, executor, stop_reason,
                          include_options=settings.options_track_enabled)
+        finish_alerts(alerts, notifier, repos, executor, monitor, stop_reason, failed, tracks)
         try:
             client.close()
         except Exception as exc:
             logging.getLogger(__name__).warning("Closing MongoDB failed: %s", short_error(exc))
     return 0
+
+
+def finish_alerts(alerts: AlertManager, notifier: object, repos: Repositories | None,
+                  executor: object, monitor: AlertMonitor | None, stop_reason: str, failed: bool,
+                  tracks: list[str]) -> None:
+    """End-of-day summary (at 15:31, after a normal close), then "bot stopped". Never raises."""
+    try:
+        if monitor is not None:
+            pnl = monitor.pnl_today()
+        else:
+            pnl = {EQUITY_TRACK: float(getattr(executor, "realised_pnl_today", 0.0) or 0.0)}
+        now = utc_now()
+        market_closed = stop_reason.startswith("market closed")
+        if market_closed or (executor is not None and now >= ist_datetime(ist_today(now),
+                                                                          get_settings().square_off_time)):
+            if market_closed:
+                wait_until(ist_datetime(ist_today(now), DAILY_SUMMARY_AT))
+            send_daily_summaries(alerts, repos, pnl, tracks)
+        alerts.stopped(stop_reason, failed, pnl if executor is not None else None)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Final alerts failed: %s", short_error(exc))
+    try:
+        notifier.close(timeout=15)  # type: ignore[attr-defined]
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Closing Telegram alerts failed: %s", short_error(exc))
 
 
 if __name__ == "__main__":

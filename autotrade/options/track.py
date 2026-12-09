@@ -331,7 +331,10 @@ class OptionsTrack:
             f"(1 lot) @ {fill:.2f} [{source}; planned {planned:.2f}, slippage {fill - planned:+.2f}] "
             f"spot {pending.spot:.2f} -> ATM {contract.strike:g} | stop {pos.stop_loss:.2f}, "
             f"target {pos.target:.2f}, time stop {ist_clock(at + timedelta(minutes=self.settings.options_time_stop_min))}"),
-            symbol=contract.trading_symbol, planned=planned, fill=fill)
+            symbol=contract.trading_symbol, planned=planned, fill=fill, price=fill,
+            direction="BUY", quantity=pos.quantity, stop_loss=pos.stop_loss, target=pos.target,
+            at=at, note=f"Spot {pending.spot:.2f} -> ATM {contract.strike:g} {contract.option_type} "
+                        f"(1 lot); time stop {ist_clock(at + timedelta(minutes=self.settings.options_time_stop_min))}")
 
     def _skip(self, signal: Signal, reason: str, at: datetime) -> None:
         if self.pending_entry is not None and self.pending_entry.signal.signal_id == signal.signal_id:
@@ -412,7 +415,8 @@ class OptionsTrack:
             f"[{source}; planned {planned:.2f}] — gross {rupees(trade.gross_pnl, True)}, charges "
             f"{rupees(trade.charges)}, net {rupees(trade.net_pnl, True)} | options P&L today "
             f"{rupees(self.executor.realised_pnl_today, True)}"), symbol=trade.symbol, reason=reason,
-            net_pnl=trade.net_pnl)
+            net_pnl=trade.net_pnl, price=fill, quantity=trade.quantity, gross_pnl=trade.gross_pnl,
+            charges=trade.charges, at=at)
         self._refresh_strikes()
         if reason == "DAILY_LOSS" or self.executor.realised_pnl_today <= -self.settings.options_daily_max_loss:
             self._stop_for_day(f"loss {rupees(self.executor.realised_pnl_today, True)} after charges", at)

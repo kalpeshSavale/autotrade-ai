@@ -37,6 +37,9 @@ OPTIONS_FIELDS = (
     "options_charges_verified",
 )
 
+# Telegram alerts (optional). A blank value means "not set".
+ALERT_FIELDS = ("telegram_bot_token", "telegram_chat_id", "alerts_trades")
+
 # .env names that are accepted for a setting besides its own name.
 # BUG FIX (first live session): the bot used Rs 1,00,000 because .env said
 # CAPITAL=20000, but the setting was only read from PAPER_CAPITAL. Both work now.
@@ -58,12 +61,18 @@ class Settings(BaseSettings):
     execution_mode: Literal["paper"] = "paper"
 
     angel_api_key: SecretStr | None = None
-    angel_client_code: str | None = None
+    # Not a password, but it identifies your account: never shown in repr()/str().
+    angel_client_code: str | None = Field(default=None, repr=False)
     angel_pin: SecretStr | None = None
     angel_totp_secret: SecretStr | None = None
 
     mongodb_uri: SecretStr | None = None
     mongodb_db: str = "autotrade"
+
+    # --- Telegram alerts (optional; both must be set, otherwise alerts are off) ---
+    telegram_bot_token: SecretStr | None = None
+    telegram_chat_id: str | None = Field(default=None, repr=False)
+    alerts_trades: bool = True  # a message for every paper entry and exit
 
     log_level: str = "INFO"
     display_timezone: str = "Asia/Kolkata"
@@ -176,7 +185,7 @@ class Settings(BaseSettings):
         "strategy_volume_avg_period", "strategy_rsi_long_min", "strategy_rsi_long_max",
         "strategy_rsi_short_min", "strategy_rsi_short_max", "strategy_volume_multiplier",
         "strategy_warmup_bars", "allow_short",
-        *RISK_AND_COST_FIELDS, *OPTIONS_FIELDS,
+        *RISK_AND_COST_FIELDS, *OPTIONS_FIELDS, *ALERT_FIELDS,
         mode="before",
     )
     @classmethod

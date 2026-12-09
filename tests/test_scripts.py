@@ -60,6 +60,7 @@ def test_run_paper_trader_exits_early_when_market_is_closed(monkeypatch, capsys,
     script = load_script("run_paper_trader")
     monkeypatch.setattr(script, "LOG_DIR", tmp_path)
     monkeypatch.setattr(script, "get_settings", lambda: settings)
+    monkeypatch.setattr(script, "unknown_env_keys", lambda: [])  # never look at the real .env
     monkeypatch.setattr(script, "utc_now", lambda: now)
     monkeypatch.setattr(script.mongo, "create_client",
                         lambda s: pytest.fail("must not connect when the market is closed"))
