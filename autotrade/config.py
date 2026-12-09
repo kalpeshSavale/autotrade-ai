@@ -34,7 +34,7 @@ OPTIONS_FIELDS = (
     "options_strikes_each_side", "options_futures_roll_days", "options_underlying",
     "options_brokerage_per_order", "options_stt_sell_pct", "options_exchange_txn_pct",
     "options_sebi_fee_per_crore", "options_stamp_duty_buy_pct", "options_gst_pct",
-    "options_charges_verified",
+    "options_charges_verified", "options_risk_free_rate_pct",
 )
 
 # Telegram alerts (optional). A blank value means "not set".
@@ -152,6 +152,8 @@ class Settings(BaseSettings):
     options_stamp_duty_buy_pct: float = Field(default=0.003, ge=0)  # % of premium, buy side
     options_gst_pct: float = Field(default=18.0, ge=0)
     options_charges_verified: bool = False
+    # Journal only (estimated implied volatility); never used for trading decisions.
+    options_risk_free_rate_pct: float = Field(default=6.5, ge=0, le=25)
 
     @model_validator(mode="after")
     def _check_time_order(self) -> "Settings":

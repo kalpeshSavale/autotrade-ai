@@ -89,6 +89,7 @@ class Signal(BaseModel):
     outcome_at: UtcDatetime | None = None
     entry_order_id: str | None = None  # the paper ENTRY order, if ENTERED
     entered_symbol: str | None = None  # what was bought (options: the option contract)
+    details: dict[str, Any] = Field(default_factory=dict)  # options: spot/futures at the signal
 
 
 class PaperOrder(BaseModel):

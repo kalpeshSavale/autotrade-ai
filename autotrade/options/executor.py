@@ -22,7 +22,7 @@ import logging
 from datetime import date, datetime, time, timedelta
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from autotrade.config import ALLOWED_EXECUTION_MODE, Settings
 from autotrade.db.guard import DatabaseUnavailable
@@ -31,6 +31,7 @@ from autotrade.db.repositories import Repositories
 from autotrade.errors import LiveTradingDisabledError
 from autotrade.execution.costs import ChargeBreakdown, ChargeRates, order_charges
 from autotrade.execution.excursion import PriceRange, excursion, seconds_between, slippage_fields
+from autotrade.options.snapshot import trade_moves
 from autotrade.options.contracts import OptionContract
 from autotrade.timeutils import IST, UTC, ensure_utc, ist_today
 
@@ -76,6 +77,7 @@ class OptionPosition(BaseModel):
     high_seen: float | None = None  # premium range while open (MFE/MAE)
     low_seen: float | None = None
     excursion_partial: bool = False  # True if reloaded after a restart
+    entry_snapshot: dict[str, Any] = Field(default_factory=dict)  # journal: market at the entry fill
 
     def unrealised_pnl(self) -> float:
         """Rupees, after the entry charges already paid."""
@@ -108,7 +110,8 @@ class OptionsPaperExecutor:
     # ------------------------------------------------------------ the only two order actions
 
     def buy_to_open(self, contract: OptionContract, planned_price: float, fill_price: float,
-                    at: datetime, signal: Signal | None, fill_source: str) -> OptionPosition:
+                    at: datetime, signal: Signal | None, fill_source: str,
+                    entry_snapshot: dict[str, Any] | None = None) -> OptionPosition:
         """BUY exactly 1 lot of `contract` to open a long option position."""
         self._check_mode()
         if self.position is not None:
@@ -132,14 +135,16 @@ class OptionsPaperExecutor:
             planned_entry_price=planned_price, stop_loss=stop_loss, target=target,
             signal_id=signal.signal_id if signal else None, entry_order_id=order.paper_order_id,
             entry_charges=charges, last_price=planned_price,
-            strategy_version_id=signal.strategy_version_id if signal else None)
+            strategy_version_id=signal.strategy_version_id if signal else None,
+            entry_snapshot=dict(entry_snapshot or {}))
         self.position.see(planned_price)
         self.trades_today += 1
         self._save_position(status="OPEN")
         return self.position
 
     def sell_to_close(self, trading_symbol: str, planned_price: float, fill_price: float,
-                      at: datetime, reason: str, fill_source: str) -> PaperTrade:
+                      at: datetime, reason: str, fill_source: str,
+                      exit_snapshot: dict[str, Any] | None = None) -> PaperTrade:
         """SELL exactly the held quantity of the held contract, to close it."""
         self._check_mode()
         pos = self.position
@@ -163,7 +168,10 @@ class OptionsPaperExecutor:
             exit_time=at, exit_price=fill_price, exit_reason=reason, stop_loss=pos.stop_loss,
             target=pos.target, gross_pnl=gross, charges=charges_total,
             charges_breakdown=all_charges.rounded(), net_pnl=round(gross - charges_total, 2),
-            track=OPTIONS_TRACK, details=self._contract_details(pos.contract),
+            track=OPTIONS_TRACK, details={
+                **self._contract_details(pos.contract), "entry": pos.entry_snapshot,
+                "exit": dict(exit_snapshot or {}),
+                **trade_moves(pos.entry_snapshot, exit_snapshot or {})},
             run_id=self.run_id, strategy_version_id=pos.strategy_version_id,
             time_in_trade_sec=seconds_between(pos.entry_time, at),
             excursion_partial=pos.excursion_partial,
@@ -261,5 +269,6 @@ class OptionsPaperExecutor:
             details={**self._contract_details(pos.contract), "contract": pos.contract.model_dump(mode="json"),
                      "planned_entry_price": pos.planned_entry_price,
                      "strategy_version_id": pos.strategy_version_id,
+                     "entry_snapshot": pos.entry_snapshot,
                      "entry_charges": pos.entry_charges.model_dump()},
         ))

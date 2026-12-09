@@ -50,6 +50,7 @@ from autotrade.journal.recorder import TradeJournal
 from autotrade.options.contracts import OptionContract, OptionsUniverse, OptionType
 from autotrade.options.executor import OptionPosition, OptionsPaperExecutor
 from autotrade.options.quotes import Quote, parse_message
+from autotrade.options.snapshot import market_snapshot, signal_snapshot
 from autotrade.risk.risk_manager import RiskManager
 from autotrade.strategy.ema_vwap_rsi import EmaVwapRsiConfig, EmaVwapRsiStrategy
 from autotrade.timeutils import IST, ensure_utc, ist_today
@@ -109,6 +110,7 @@ class OptionsTrack:
         self.history = pd.DataFrame(columns=CANDLE_COLUMNS)
         self.options_by_token = universe.by_token()
         self.spot: Quote | None = None
+        self.last_future: Quote | None = None  # latest futures tick (journal: futures price at fills)
         self.quotes: dict[str, Quote] = {}  # option token -> latest quote
         self.pending_entry: PendingEntry | None = None
         self.pending_exit: tuple[str, datetime] | None = None  # (reason, since)
@@ -142,7 +144,8 @@ class OptionsTrack:
                 signal_id=p.signal_id, entry_order_id=p.entry_order_id or "",
                 entry_charges=ChargeBreakdown(**p.details.get("entry_charges", {})),
                 last_price=float(p.last_price or p.avg_price),
-                strategy_version_id=p.details.get("strategy_version_id")))
+                strategy_version_id=p.details.get("strategy_version_id"),
+                entry_snapshot=p.details.get("entry_snapshot") or {}))
             self.options_by_token.setdefault(contract.token, contract)
             if ist_today(p.opened_at) != ist_today(now):
                 self._close(p.last_price or p.avg_price, p.last_price or p.avg_price, now,
@@ -181,6 +184,7 @@ class OptionsTrack:
 
     def _on_quote(self, q: Quote) -> None:
         if q.exchange_type == NSE_FO and q.token == self.universe.future.token:
+            self.last_future = q
             self.aggregator.add_tick(QuoteTick(symbol=self.future_symbol, price=q.ltp,
                                                cumulative_volume=q.cumulative_volume, timestamp=q.timestamp))
         elif q.exchange_type == NSE_CM and q.token == self.universe.index.token:
@@ -240,13 +244,15 @@ class OptionsTrack:
 
         if signal is None:
             return
-        signal = self.journal.stamp(signal.model_copy(update={"strategy": STRATEGY_NAME}), OPTIONS_TRACK)
+        option_type: OptionType = "CE" if signal.side == "LONG" else "PE"
+        signal = self.journal.stamp(signal.model_copy(update={
+            "strategy": STRATEGY_NAME, "details": self._signal_snapshot(signal, end, option_type)}),
+            OPTIONS_TRACK)
         self.signals_today += 1
         try:
             self.repos.signals.insert(signal)
         except DatabaseUnavailable:
             pass
-        option_type: OptionType = "CE" if signal.side == "LONG" else "PE"
         self.reporter.emit("signal", f"OPTIONS {ist_clock(signal.timestamp)}   SIGNAL   {signal.side} "
                                      f"{self.future_symbol} -> buy ATM {'CALL' if option_type == 'CE' else 'PUT'}"
                                      f" — {signal.reason}", signal_id=signal.signal_id, side=signal.side)
@@ -329,7 +335,9 @@ class OptionsTrack:
             return
         at = ensure_utc(q.timestamp)
         self.pending_entry = None
-        pos = self.executor.buy_to_open(contract, planned, fill, at, pending.signal, source)
+        pos = self.executor.buy_to_open(
+            contract, planned, fill, at, pending.signal, source,
+            entry_snapshot=self._fill_snapshot(contract, at, planned, fill, q, spot=pending.spot))
         self.journal.entered(pending.signal, at, pos.entry_order_id, contract.trading_symbol)
         self.reporter.emit("entry", (
             f"OPTIONS {ist_clock(at)}   ENTRY    PAPER BUY {contract.trading_symbol} x{pos.quantity} "
@@ -409,12 +417,15 @@ class OptionsTrack:
         else:
             fill = round(max(planned * (1 - self.settings.options_slippage_pct / 100), 0.05), 2)
             source = f"LTP - {self.settings.options_slippage_pct:g}% slippage"
-        self._close(planned, fill, at, reason, source)
+        self._close(planned, fill, at, reason, source, q)
 
-    def _close(self, planned: float, fill: float, at: datetime, reason: str, source: str) -> None:
+    def _close(self, planned: float, fill: float, at: datetime, reason: str, source: str,
+               q: Quote | None = None) -> None:
         pos = self.executor.position
         assert pos is not None
-        trade = self.executor.sell_to_close(pos.contract.trading_symbol, planned, fill, at, reason, source)
+        trade = self.executor.sell_to_close(
+            pos.contract.trading_symbol, planned, fill, at, reason, source,
+            exit_snapshot=self._fill_snapshot(pos.contract, at, planned, fill, q))
         self.pending_exit = None
         self.reporter.emit("exit", (
             f"OPTIONS {ist_clock(at)}   EXIT     PAPER SELL {trade.symbol} {reason} @ {fill:.2f} "
@@ -439,6 +450,30 @@ class OptionsTrack:
             pass
         self.reporter.warning(f"OPTIONS daily max loss {rupees(self.settings.options_daily_max_loss)} "
                               f"reached ({reason}): options track stopped for today. Equity is not affected.")
+
+    # ------------------------------------------------------------ journal snapshots (observation only)
+
+    def _signal_snapshot(self, signal: Signal, end: datetime, option_type: str) -> dict[str, Any]:
+        spot = self.spot
+        try:
+            atm = self.universe.atm_strike(spot.ltp) if spot is not None else None
+        except Exception:
+            atm = None
+        return signal_snapshot(end, spot.ltp if spot else None, spot.timestamp if spot else None,
+                               signal.price, self.last_future.ltp if self.last_future else None,
+                               atm, option_type)
+
+    def _fill_snapshot(self, contract: OptionContract, at: datetime, planned: float, fill: float,
+                       q: Quote | None, spot: float | None = None) -> dict[str, Any]:
+        spot_at = self.spot.timestamp if self.spot is not None else None
+        if spot is None and self.spot is not None:
+            spot = self.spot.ltp
+        elif spot is not None and (self.spot is None or self.spot.ltp != spot):
+            spot_at = at  # came from the read-only LTP fallback just now, not the feed
+        fut = self.last_future
+        return market_snapshot(contract, at, planned, fill, q.bid if q else None, q.ask if q else None,
+                               spot, spot_at, fut.ltp if fut else None, fut.timestamp if fut else None,
+                               self.settings.options_risk_free_rate_pct)
 
     # ------------------------------------------------------------ subscriptions
 
