@@ -204,6 +204,9 @@ class TelegramNotifier:
 
 
 def alerts_configured(settings: Any) -> bool:
+    """True if Telegram is set up AND not switched off (ALERTS_ENABLED / control panel)."""
+    if not getattr(settings, "alerts_enabled", True):
+        return False
     token = getattr(settings, "telegram_bot_token", None)
     token = token.get_secret_value().strip() if token is not None else ""
     chat = str(getattr(settings, "telegram_chat_id", None) or "").strip()
@@ -212,6 +215,9 @@ def alerts_configured(settings: Any) -> bool:
 
 def create_notifier(settings: Any, api_factory: Callable[[str], TelegramApi] = TelegramApi) -> Notifier:
     """A working notifier, or a DisabledNotifier (with one warning) if not configured."""
+    if not getattr(settings, "alerts_enabled", True):
+        logger.warning("Telegram alerts are switched OFF (alerts_enabled = false in the settings).")
+        return DisabledNotifier()
     if not alerts_configured(settings):
         logger.warning("Telegram alerts are OFF: set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID in .env "
                        "(run scripts\\telegram_setup.py). Trading is not affected.")

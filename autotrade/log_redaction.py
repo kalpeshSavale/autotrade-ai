@@ -25,6 +25,7 @@ import logging
 import re
 import threading
 from typing import Any, Iterable
+from urllib.parse import unquote, urlsplit
 
 MASK = "***"
 MIN_SECRET_LENGTH = 4  # shorter values would mask normal words
@@ -85,13 +86,28 @@ def register_secrets(*values: Any) -> None:
     REDACTOR.add(*values)
 
 
+def uri_password(uri: Any) -> list[str]:
+    """The password inside a connection string (as written and URL-decoded), so it is
+    masked even when it appears on its own, without the rest of the URI."""
+    raw = uri.get_secret_value() if hasattr(uri, "get_secret_value") else uri
+    if not raw:
+        return []
+    try:
+        password = urlsplit(str(raw).strip()).password
+    except ValueError:
+        return []
+    return [p for p in {password, unquote(password or "")} if p]
+
+
 def register_settings_secrets(settings: Any) -> None:
-    """Every secret-looking field of Settings (SecretStr) plus the Angel client code."""
+    """Every secret-looking field of Settings (SecretStr), the Angel client code,
+    the Telegram chat id and the password inside the MongoDB URI."""
     if settings is None:
         return
     values = [getattr(settings, name, None) for name in type(settings).model_fields]
     REDACTOR.add(*(v for v in values if hasattr(v, "get_secret_value")))
-    REDACTOR.add(getattr(settings, "angel_client_code", None))
+    REDACTOR.add(getattr(settings, "angel_client_code", None), getattr(settings, "telegram_chat_id", None))
+    REDACTOR.add(*uri_password(getattr(settings, "mongodb_uri", None)))
 
 
 def redact_text(text: str) -> str:

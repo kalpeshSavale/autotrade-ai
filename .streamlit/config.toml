@@ -1,0 +1,11 @@
+# Streamlit settings for the control panel (app/control_panel.py).
+# The listen address and port come from config/settings.json (panel_host / panel_port)
+# via scripts/run_control_panel.py, not from this file.
+[runner]
+magicEnabled = false
+
+[browser]
+gatherUsageStats = false
+
+[server]
+headless = true

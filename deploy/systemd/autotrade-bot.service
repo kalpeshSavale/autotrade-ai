@@ -1,0 +1,30 @@
+# AutoTrade AI paper trader (PAPER TRADING ONLY) - systemd service.
+# Install: see deploy/README.md. Paths assume /opt/autotrade_ai and user "autotrade".
+[Unit]
+Description=AutoTrade AI paper trader (paper trading only)
+Wants=network-online.target
+After=network-online.target
+# Restart forever on errors (the trader itself stops after 15:30 IST with exit code 0).
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=autotrade
+WorkingDirectory=/opt/autotrade_ai
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONIOENCODING=utf-8
+# Setup checks first (.env keys, MongoDB, Angel One login). A failure is retried below.
+ExecStartPre=/opt/autotrade_ai/.venv/bin/python scripts/check_setup.py
+ExecStart=/opt/autotrade_ai/.venv/bin/python scripts/run_paper_trader.py
+# Exit 0 = finished or stopped from the control panel: no restart.
+# Exit 3 = another trader is already running: no restart.
+# Exit 4 = main loop stalled (or any other error): restart after 2 minutes.
+Restart=on-failure
+RestartSec=120
+RestartPreventExitStatus=3
+# Graceful stop: SIGTERM -> the trader stops cleanly and writes its final report.
+KillSignal=SIGTERM
+TimeoutStopSec=120
+
+[Install]
+WantedBy=multi-user.target

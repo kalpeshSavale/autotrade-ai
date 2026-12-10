@@ -19,7 +19,9 @@ Both catch every error: alerts must never disturb trading.
 from __future__ import annotations
 
 import faulthandler
+import json
 import logging
+import os
 import sys
 import threading
 import traceback
@@ -197,8 +199,11 @@ class LoopWatchdog:
         main_thread_id: int | None = None,
         exit_after: timedelta | None = None,
         on_exit: Callable[[str], Any] | None = None,
+        status_file: Path | None = None,
     ) -> None:
         self.alerts = alerts
+        # logs/loop_status.json, read by the control panel (main-loop / stall state).
+        self.status_file = status_file
         self.clock = clock
         self.stuck_after = stuck_after
         self.check_every = check_every
@@ -248,6 +253,33 @@ class LoopWatchdog:
             if self.stalled:
                 self.stalled = False
             self.alerts.resolved("main_loop", ["The main loop is running again; new entries allowed."])
+        self.write_status(now)
+
+    def status(self, now: datetime | None = None, state: str | None = None) -> dict[str, Any]:
+        now = ensure_utc(now or self.clock())
+        last = self.last_beat
+        return {
+            "updated_at": now.isoformat(),
+            "pid": os.getpid(),
+            "state": state or ("stalled" if self.stalled else "running"),
+            "last_progress_at": last.isoformat() if last else None,
+            "seconds_since_progress": int((now - last).total_seconds()) if last else None,
+            "stalled": self.stalled,
+            "top_frame": self.last_top_frame if self.stalled else "",
+            "dump": str(self.last_dump) if self.stalled and self.last_dump else None,
+        }
+
+    def write_status(self, now: datetime | None = None, state: str | None = None) -> None:
+        """Write logs/loop_status.json (atomically). Never raises."""
+        if self.status_file is None:
+            return
+        try:
+            self.status_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.status_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.status(now, state)), encoding="utf-8")
+            os.replace(tmp, self.status_file)
+        except Exception as exc:  # noqa: BLE001 - the panel's view must never disturb trading
+            logger.debug("Could not write the loop status file: %s", exc)
 
     def main_top_frame(self) -> str:
         """'file.py:123 in function' of the main thread's innermost frame, plus the
@@ -290,6 +322,7 @@ class LoopWatchdog:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=2)
+        self.write_status(state="stopped")
 
     def _loop(self) -> None:
         while not self._stop.wait(self.check_every):

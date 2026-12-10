@@ -1,0 +1,18 @@
+# AutoTrade AI control panel (web page). Listens on panel_host:panel_port from
+# config/settings.json - on the server set panel_host to the Tailscale address.
+[Unit]
+Description=AutoTrade AI control panel
+Wants=network-online.target tailscaled.service
+After=network-online.target tailscaled.service
+
+[Service]
+Type=simple
+User=autotrade
+WorkingDirectory=/opt/autotrade_ai
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/autotrade_ai/.venv/bin/python scripts/run_control_panel.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

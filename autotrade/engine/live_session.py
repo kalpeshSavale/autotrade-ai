@@ -335,13 +335,15 @@ def wait_for_market_open(
     heartbeat: Callable[[datetime], Any] | None = None,
     lead_seconds: float = 60,
     heartbeat_seconds: float = 30,
-) -> None:
+    should_stop: Callable[[], bool] = lambda: False,
+) -> bool:
     """If it's before 09:15 IST, wait until `lead_seconds` before the open.
-    Ctrl+C works while waiting (sleep is done in 1-second steps)."""
+    Ctrl+C works while waiting (sleep is done in 1-second steps). Returns False if
+    should_stop() said so (stop flag / SIGTERM), True otherwise."""
     now = clock()
     target = market_open_at(now) - timedelta(seconds=lead_seconds)
     if now >= target:
-        return
+        return True
     reporter.info(f"Market opens at 09:15 IST. Waiting until {ist_clock(target)} "
                   f"(about {int((target - now).total_seconds() // 60)} minutes). Press Ctrl+C to stop.")
     next_beat = now
@@ -349,5 +351,8 @@ def wait_for_market_open(
         if heartbeat is not None and now >= next_beat:
             heartbeat(now)
             next_beat = now + timedelta(seconds=heartbeat_seconds)
+        if should_stop():
+            return False
         sleep(min(1.0, max((target - now).total_seconds(), 0.0)))
         now = clock()
+    return True

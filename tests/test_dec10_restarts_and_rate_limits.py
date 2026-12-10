@@ -348,7 +348,7 @@ def test_start_script_retries_setup_checks_and_knows_the_new_exit_codes() -> Non
     code = raw.decode()
     assert "'scripts\\run_paper_trader.py' '--is-running'" in code  # never two traders
     assert "$MaxSetupAttempts = 15" in code and "$SetupRetryWaitSeconds = 120" in code
-    assert "Start-Sleep -Seconds $SetupRetryWaitSeconds" in code  # a failed check is retried
+    assert "Wait-OrStop $SetupRetryWaitSeconds" in code  # a failed check is retried (unless stopped)
     assert "$AlreadyRunningExitCode = 3" in code and "$StallExitCode = 4" in code
     loop = code[code.index("3. paper trader"):]
     assert "$code -eq $AlreadyRunningExitCode" in loop and "break" in loop

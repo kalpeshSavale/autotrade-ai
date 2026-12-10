@@ -5,3 +5,5 @@ __pycache__/
 data_cache/
 .pytest_cache/
 logs/
+config/settings.json
+config/settings.json.tmp

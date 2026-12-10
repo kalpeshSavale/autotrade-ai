@@ -1,4 +1,14 @@
-"""Application settings, loaded from the .env file.
+"""Application settings.
+
+WHERE SETTINGS COME FROM (highest priority first):
+  1. config/settings.json  - every NON-secret setting (capital, stop-loss, entry
+     windows, tracks on/off, ...). The control panel edits this file.
+  2. environment variables / .env - secrets (API keys, passwords, MongoDB URI,
+     Telegram token). Older non-secret values still in .env keep working; the
+     control panel shows them with a "move to settings.json" notice.
+  3. the defaults written below.
+settings.json can NEVER hold secrets or EXECUTION_MODE: such keys are ignored.
+Every value is checked by the same rules (ranges, time order) wherever it comes from.
 
 Secrets are stored as SecretStr so they are hidden ("**********") if a
 settings object is ever printed or logged.
@@ -7,12 +17,15 @@ SAFETY: EXECUTION_MODE only accepts "paper". Any other value (e.g. "live")
 makes Settings() raise a validation error, so the program stops at startup.
 """
 
+import json
 from datetime import time
 from functools import lru_cache
-from typing import Literal
+from pathlib import Path
+from typing import Any, Literal
 
 from pydantic import AliasChoices, Field, SecretStr, ValidationInfo, field_validator, model_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic.fields import FieldInfo
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 ALLOWED_EXECUTION_MODE = "paper"
 
@@ -47,7 +60,54 @@ ROBUSTNESS_FIELDS = (
 )
 
 # Telegram alerts (optional). A blank value means "not set".
-ALERT_FIELDS = ("telegram_bot_token", "telegram_chat_id", "alerts_trades")
+ALERT_FIELDS = ("telegram_bot_token", "telegram_chat_id", "alerts_trades", "alerts_enabled")
+
+# Control panel and bot control (server). Blank = default.
+PANEL_FIELDS = ("panel_host", "panel_port", "panel_password", "bot_control_backend",
+                "bot_service_name", "bot_systemd_use_sudo")
+
+# Secrets: ONLY in .env, never in config/settings.json, never shown by the control panel.
+SECRET_SETTINGS = ("angel_api_key", "angel_client_code", "angel_pin", "angel_totp_secret",
+                   "mongodb_uri", "telegram_bot_token", "telegram_chat_id", "panel_password")
+# Never read from settings.json and never editable (paper trading only).
+LOCKED_SETTINGS = ("execution_mode",)
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+# The non-secret settings file. Tests point this somewhere else (or to None = no file).
+SETTINGS_FILE: Path | None = PROJECT_ROOT / "config" / "settings.json"
+
+
+class SettingsFileError(ValueError):
+    """config/settings.json exists but can't be read as a JSON object."""
+
+
+def read_settings_file(path: Path | None) -> dict[str, Any]:
+    """The raw JSON object in the settings file ({} if there is no file)."""
+    if path is None or not Path(path).exists():
+        return {}
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8") or "{}")
+    except (OSError, ValueError) as exc:
+        raise SettingsFileError(f"{path} is not valid JSON ({exc}). Fix or delete it.") from exc
+    if not isinstance(data, dict):
+        raise SettingsFileError(f"{path} must contain a JSON object {{...}}")
+    return data
+
+
+def file_settable(name: str) -> bool:
+    """May this setting come from config/settings.json? (not a secret, not EXECUTION_MODE)"""
+    return name in Settings.model_fields and name not in SECRET_SETTINGS and name not in LOCKED_SETTINGS
+
+
+class SettingsFileSource(PydanticBaseSettingsSource):
+    """Reads config/settings.json. Secrets, EXECUTION_MODE and unknown keys are IGNORED."""
+
+    def get_field_value(self, field: FieldInfo, field_name: str) -> tuple[Any, str, bool]:
+        return None, field_name, False  # not used: __call__ returns everything at once
+
+    def __call__(self) -> dict[str, Any]:
+        data = read_settings_file(SETTINGS_FILE)
+        return {key: value for key, value in data.items() if file_settable(key)}
 
 # .env names that are accepted for a setting besides its own name.
 # BUG FIX (first live session): the bot used Rs 1,00,000 because .env said
@@ -82,6 +142,7 @@ class Settings(BaseSettings):
     telegram_bot_token: SecretStr | None = None
     telegram_chat_id: str | None = Field(default=None, repr=False)
     alerts_trades: bool = True  # a message for every paper entry and exit
+    alerts_enabled: bool = True  # master switch: False = no Telegram messages at all
 
     log_level: str = "INFO"
     display_timezone: str = "Asia/Kolkata"
@@ -199,6 +260,32 @@ class Settings(BaseSettings):
     # script restarts it (0 = never). Open positions are reloaded from MongoDB.
     stall_exit_minutes: int = Field(default=10, ge=0, le=120)
 
+    # --- Control panel (app/control_panel.py) and bot control ---
+    # The panel listens here. On the server: the Tailscale address (e.g. 100.x.y.z).
+    panel_host: str = "127.0.0.1"
+    panel_port: int = Field(default=8501, ge=1, le=65535)
+    # Optional: if set (in .env), the panel asks for this password. Plain text or a
+    # hash made by scripts\hash_panel_password.py ("pbkdf2_sha256$...").
+    panel_password: SecretStr | None = None
+    # How the panel starts/stops the bot: "systemd" (Linux server), "local" (Windows
+    # dev: runs scripts\start_trading_day.ps1) or "auto" (systemd on Linux, else local).
+    bot_control_backend: Literal["auto", "systemd", "local"] = "auto"
+    bot_service_name: str = Field(default="autotrade-bot", pattern=r"^[A-Za-z0-9_.@-]+$")
+    bot_systemd_use_sudo: bool = True  # "sudo -n systemctl ..." (see deploy/README.md)
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        # First wins: settings.json > environment > .env > defaults.
+        return (init_settings, SettingsFileSource(settings_cls), env_settings, dotenv_settings,
+                file_secret_settings)
+
     @model_validator(mode="after")
     def _check_time_order(self) -> "Settings":
         if not self.entry_start_time < self.entry_end_time < self.square_off_time:
@@ -231,7 +318,7 @@ class Settings(BaseSettings):
         "strategy_volume_avg_period", "strategy_rsi_long_min", "strategy_rsi_long_max",
         "strategy_rsi_short_min", "strategy_rsi_short_max", "strategy_volume_multiplier",
         "strategy_warmup_bars", "allow_short",
-        *RISK_AND_COST_FIELDS, *OPTIONS_FIELDS, *ALERT_FIELDS, *ROBUSTNESS_FIELDS,
+        *RISK_AND_COST_FIELDS, *OPTIONS_FIELDS, *ALERT_FIELDS, *ROBUSTNESS_FIELDS, *PANEL_FIELDS,
         mode="before",
     )
     @classmethod

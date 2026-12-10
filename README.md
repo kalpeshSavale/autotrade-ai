@@ -116,6 +116,38 @@ known price (reason `STALE_PREVIOUS_DAY`) and counted on that earlier day.
 Keep the Windows clock synced (Settings → Time & language → Sync now): candles close by
 the PC clock.
 
+## Settings
+
+* `.env` holds **only secrets** (Angel One keys, MongoDB URI, Telegram token/chat id,
+  optional `PANEL_PASSWORD`). See `.env.example`.
+* Every other setting lives in `config/settings.json` (start from
+  `config/settings.example.json`, or use the control panel). Priority:
+  `config/settings.json` > `.env` > defaults. Old non-secret lines in `.env` still work;
+  the panel shows them with a "move to settings" button.
+* Changes apply at the **next start** of the bot. `EXECUTION_MODE` can never be changed.
+
+## Control panel (web page)
+
+```powershell
+cd D:\Projects\autotrade_ai
+.\.venv\Scripts\python.exe scripts\run_control_panel.py
+```
+
+Then open http://127.0.0.1:8501 in a browser on the same PC. Its pages are:
+
+* **Home** — bot status, heartbeat, main-loop status, MongoDB, Angel One rate-limit
+  pause, today's P&L and kill switch per track, and the last 20 signals.
+* **Controls** — Start, Stop, Restart and the kill switch. On Windows, Start runs
+  `scripts\start_trading_day.ps1` in a new window. Stop is graceful.
+* **Settings** — forms per track. Every change is written to the audit log and sent
+  as a Telegram message.
+* **Reports**, **Setup** (setup checks, public IP for Atlas) and **Logs** (redacted
+  logs and stall dumps).
+
+The panel never shows secrets. Optional password: put
+`PANEL_PASSWORD=<hash from scripts\hash_panel_password.py>` in `.env`.
+For the Linux server (systemd + Tailscale), see `deploy/README.md`.
+
 ## Safety design
 
 1. **Config lock** – `EXECUTION_MODE` accepts only `paper`. Anything else stops the program at startup.
@@ -127,8 +159,8 @@ the PC clock.
 
 ## Manual kill switch
 
-To stop all paper trading immediately, set `kill_switch` to `true` in the MongoDB
-`system_state` collection (document `{"key": "kill_switch", "value": true}`). Open paper
+To stop all paper trading immediately, use **Controls → Manual kill switch** in the
+control panel, or set `kill_switch` to `true` in the MongoDB `system_state` collection (document `{"key": "kill_switch", "value": true}`). Open paper
 positions are closed at their latest price and no new trades are taken until you set it
 back to `false`. The daily loss switch (2% of capital by default) turns itself on for the
 rest of the day and resets the next trading day.

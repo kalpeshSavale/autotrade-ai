@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 from typing import IO
 
@@ -38,11 +39,20 @@ class SingleInstanceLock:
     def held(self) -> bool:
         return self._handle is not None
 
-    def acquire(self) -> None:
-        """Take the lock or raise AlreadyRunningError (with the other PID if known)."""
+    def acquire(self, retries: int = 0, wait: float = 0.2) -> None:
+        """Take the lock or raise AlreadyRunningError (with the other PID if known).
+
+        retries: try again this many times (`wait` seconds apart) first, so a quick
+        "is it running?" look by the control panel can never block a real start."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         handle = open(self.path, "a+", encoding="ascii")  # noqa: SIM115 - kept open while running
-        if not _try_lock(handle):
+        locked = _try_lock(handle)
+        for _ in range(retries):
+            if locked:
+                break
+            time.sleep(wait)
+            locked = _try_lock(handle)
+        if not locked:
             handle.close()
             raise AlreadyRunningError(read_pid(self.path))
         handle.seek(0)
@@ -77,14 +87,24 @@ def read_pid(path: Path = DEFAULT_LOCK_FILE) -> int | None:
 
 
 def is_running(path: Path = DEFAULT_LOCK_FILE) -> int | None:
-    """PID of a running trader (lock taken), or None if none is running."""
-    probe = SingleInstanceLock(path)
+    """PID of a running trader (lock taken), or None if none is running.
+
+    Only LOOKS: the lock is taken for a moment and released, the PID file is not
+    changed (used by the control panel every few seconds)."""
+    path = Path(path)
+    if not path.exists():
+        return None
     try:
-        probe.acquire()
-    except AlreadyRunningError as exc:
-        return exc.pid or -1
-    probe.release()
-    return None
+        handle = open(path, "a+", encoding="ascii")  # noqa: SIM115
+    except OSError:
+        return None
+    try:
+        if not _try_lock(handle):
+            return read_pid(path) or -1
+        _unlock(handle)
+        return None
+    finally:
+        handle.close()
 
 
 if sys.platform == "win32":
@@ -104,7 +124,7 @@ if sys.platform == "win32":
             msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
         except OSError:
             pass
-else:  # pragma: no cover - the trader runs on Windows; this keeps tests portable
+else:  # Linux server (systemd) and other POSIX systems
     import fcntl
 
     def _try_lock(handle: IO[str]) -> bool:

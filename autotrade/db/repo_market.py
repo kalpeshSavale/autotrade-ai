@@ -79,6 +79,11 @@ class SignalRepository(Repository[Signal]):
         query = {"timestamp": {"$gte": ensure_utc(start), "$lte": ensure_utc(end)}, **track_query(track)}
         return self._load_many(self.collection.find(query).sort("timestamp", ASCENDING))
 
+    def recent(self, limit: int = 20, track: str | None = None) -> list[Signal]:
+        """The newest signals (all tracks by default), newest first."""
+        cursor = self.collection.find(track_query(track)).sort("timestamp", DESCENDING).limit(limit)
+        return self._load_many(cursor)
+
     def get(self, signal_id: str) -> Signal | None:
         return self._load(self.collection.find_one({"signal_id": signal_id}))
 

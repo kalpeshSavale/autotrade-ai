@@ -1,0 +1,3 @@
+# Lets the control panel (user "autotrade") start/stop/restart ONLY the bot service.
+# Install with:  sudo visudo -f /etc/sudoers.d/autotrade   (paste these lines)
+autotrade ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block autotrade-bot, /usr/bin/systemctl stop --no-block autotrade-bot, /usr/bin/systemctl is-active autotrade-bot

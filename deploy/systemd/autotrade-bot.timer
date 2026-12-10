@@ -1,0 +1,11 @@
+# Starts the paper trader every weekday at 08:45 IST (before the 09:15 market open).
+[Unit]
+Description=Daily start of the AutoTrade AI paper trader (weekdays 08:45 IST)
+
+[Timer]
+OnCalendar=Mon..Fri *-*-* 08:45:00 Asia/Kolkata
+Persistent=true
+Unit=autotrade-bot.service
+
+[Install]
+WantedBy=timers.target

@@ -39,7 +39,8 @@ def _rupees(value: float) -> str:
     return f"Rs {value:,.0f}" if float(value).is_integer() else f"Rs {value:,.2f}"
 
 
-def format_settings_summary(settings: Settings, unknown_keys: list[str] | None = None) -> str:
+def format_settings_summary(settings: Settings, unknown_keys: list[str] | None = None,
+                            move_keys: list[str] | None = None) -> str:
     s = settings
     risk_rupees = s.paper_capital * s.risk_per_trade_pct / 100
     per_position = s.paper_capital / s.max_open_positions
@@ -47,7 +48,7 @@ def format_settings_summary(settings: Settings, unknown_keys: list[str] | None =
     present = [name.upper() for name in SECRET_FIELDS if getattr(s, name)]
     missing = [name.upper() for name in SECRET_FIELDS if not getattr(s, name)]
     lines = [
-        "EFFECTIVE SETTINGS (from .env + defaults)",
+        "EFFECTIVE SETTINGS (config/settings.json > .env > defaults)",
         f"  Mode               : {s.execution_mode.upper()} (simulation only, no real orders)",
         f"  Capital            : {_rupees(s.paper_capital)}",
         f"  Risk per trade     : {s.risk_per_trade_pct:g}% = {_rupees(risk_rupees)}",
@@ -74,6 +75,9 @@ def format_settings_summary(settings: Settings, unknown_keys: list[str] | None =
     lines += format_options_c3_summary(s)
     for key in unknown_keys or []:
         lines.append(f"  WARNING: .env has '{key}', which the bot does not use (check the spelling)")
+    if move_keys:
+        lines.append(f"  NOTE: move to config/settings.json (control panel > Settings): "
+                     f"{', '.join(k.upper() for k in move_keys)} are still set in .env")
     return "\n".join(lines)
 
 

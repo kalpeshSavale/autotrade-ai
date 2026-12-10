@@ -65,15 +65,30 @@ def test_options_stt_default_is_budget_2026_rate() -> None:
     assert Settings(_env_file=None).options_stt_sell_pct == 0.15
 
 
-def test_env_example_lists_every_setting_and_no_secret_values() -> None:
+def test_env_example_lists_only_secrets_and_no_secret_values() -> None:
     import re
     from pathlib import Path
 
+    from autotrade.config import SECRET_SETTINGS
+
     example = Path(__file__).resolve().parent.parent / ".env.example"
     values = dict(re.findall(r"^([A-Z0-9_]+)=(.*)$", example.read_text(encoding="utf-8"), re.M))
-    expected = {name.upper() for name in Settings.model_fields} - {"PAPER_CAPITAL"} | {"CAPITAL"}
-    assert sorted(expected - set(values)) == []
-    assert sorted(set(values) - expected) == []
-    for secret in ("ANGEL_API_KEY", "ANGEL_CLIENT_CODE", "ANGEL_PIN", "ANGEL_TOTP_SECRET",
-                   "MONGODB_URI", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
-        assert values[secret].strip() == "", f"{secret} must have no value in .env.example"
+    expected = {name.upper() for name in SECRET_SETTINGS} | {"EXECUTION_MODE"}
+    assert sorted(set(values) ^ expected) == []
+    assert values["EXECUTION_MODE"] == "paper"
+    for secret in SECRET_SETTINGS:
+        assert values[secret.upper()].strip() == "", f"{secret} must have no value in .env.example"
+
+
+def test_settings_example_json_lists_every_non_secret_setting_with_defaults() -> None:
+    import json
+    from pathlib import Path
+
+    from autotrade.config import SECRET_SETTINGS
+    from autotrade.settings_store import example_file_data
+
+    example = Path(__file__).resolve().parent.parent / "config" / "settings.example.json"
+    data = json.loads(example.read_text(encoding="utf-8"))
+    assert data == example_file_data()
+    assert not set(data) & set(SECRET_SETTINGS)
+    assert "execution_mode" not in data

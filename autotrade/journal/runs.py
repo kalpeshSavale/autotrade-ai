@@ -32,7 +32,7 @@ def run_id_for(day: Any) -> str:
 
 
 def risk_settings_snapshot(settings: Any) -> dict[str, Any]:
-    """The effective risk/cost settings (from .env + defaults). Never secrets."""
+    """The effective risk/cost settings (settings.json + .env + defaults). Never secrets."""
     return settings.model_dump(mode="json", include=set(SNAPSHOT_FIELDS))
 
 

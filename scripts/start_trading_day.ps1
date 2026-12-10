@@ -51,6 +51,8 @@ $Today = (Get-IstNow).ToString('yyyy-MM-dd')
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
 $LogFile = Join-Path $LogDir "start_trading_day_$Today.log"
 $RestartCountFile = Join-Path $LogDir "start_trading_day_$Today.restarts"
+# Written by the control panel's Stop button: stop cleanly, do not restart.
+$StopFlag = Join-Path $LogDir 'stop_requested.flag'
 
 function Write-Log([string]$Message) {
     $line = '{0} IST  {1}' -f (Get-IstNow).ToString('HH:mm:ss'), $Message
@@ -66,6 +68,21 @@ function Send-Alert([string]$Text) {
     # Python reads the Telegram settings from .env; a failed alert never stops this script.
     $output = & $Python 'scripts\send_alert.py' $Text 2>&1 | ForEach-Object { "$_" }
     Write-Log ("  alert: " + (($output | Select-Object -Last 1) -join ''))
+}
+
+function Test-StopRequested {
+    return (Test-Path -LiteralPath $StopFlag)
+}
+
+function Wait-OrStop([int]$Seconds) {
+    # Sleep in 5-second steps; returns $true as soon as a stop is requested.
+    $waited = 0
+    while ($waited -lt $Seconds) {
+        if (Test-StopRequested) { return $true }
+        Start-Sleep -Seconds 5
+        $waited += 5
+    }
+    return (Test-StopRequested)
 }
 
 function Get-RestartCount {
@@ -102,6 +119,12 @@ if ($LASTEXITCODE -eq $AlreadyRunningExitCode) {
     exit 0
 }
 
+# A stop request left over from earlier is cleared: this is a new, deliberate start.
+if (Test-StopRequested) {
+    Remove-Item -LiteralPath $StopFlag -Force -ErrorAction SilentlyContinue
+    Write-Log 'Cleared an old stop request (logs\stop_requested.flag).'
+}
+
 # ---------------------------------------------------------------- 2. setup checks (retried)
 $setupAttempt = 0
 while ($true) {
@@ -126,18 +149,25 @@ while ($true) {
         exit 1
     }
     Write-Log "Setup checks FAILED (exit code $checkCode). Trying again in $SetupRetryWaitSeconds seconds."
-    Start-Sleep -Seconds $SetupRetryWaitSeconds
+    if (Wait-OrStop $SetupRetryWaitSeconds) {
+        Write-Log 'Stop requested (control panel). The paper trader was NOT started.'
+        exit 0
+    }
 }
 Write-Log 'Setup checks passed.'
 
 # ---------------------------------------------------------------- 3. paper trader (with restarts)
 while ($true) {
+    if (Test-StopRequested) {
+        Write-Log 'Stop requested (control panel). The paper trader is not started again.'
+        break
+    }
     Write-Log 'Starting the paper trader (scripts\run_paper_trader.py) ...'
     & $Python 'scripts\run_paper_trader.py'
     $code = $LASTEXITCODE
 
     if ($code -eq 0) {
-        Write-Log 'The paper trader finished normally (exit code 0).'
+        Write-Log 'The paper trader finished normally (exit code 0; also after a Stop from the control panel).'
         break
     }
     if ($code -eq $AlreadyRunningExitCode) {
@@ -163,7 +193,10 @@ while ($true) {
     Set-Content -LiteralPath $RestartCountFile -Value $restarts -Encoding ASCII
     Write-Log "Restart $restarts of $MaxRestartsPerDay in $RestartWaitSeconds seconds."
     Send-Alert "Paper trader stopped with an error (exit code $code). Restarting in $RestartWaitSeconds s (restart $restarts of $MaxRestartsPerDay today)."
-    Start-Sleep -Seconds $RestartWaitSeconds
+    if (Wait-OrStop $RestartWaitSeconds) {
+        Write-Log 'Stop requested (control panel), so the restart is cancelled.'
+        break
+    }
 
     if (Test-AfterMarketClose) {
         Write-Log 'It is now after 15:30 IST, so the restart is cancelled.'

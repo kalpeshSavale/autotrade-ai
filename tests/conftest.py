@@ -8,7 +8,7 @@ Your real settings can reach a test in two ways, and both are blocked here:
    -> `_isolate_from_real_settings` deletes every variable Settings could use
       (all field names, aliases such as CAPITAL, and the ANGEL_/MONGODB_/
       TELEGRAM_/OPTIONS_... families) before each test.
-2. The .env file itself. -> Settings' env_file is switched off during tests,
+2. The .env file itself (and config/settings.json). -> Settings' env_file is switched off during tests,
    the cached get_settings() is cleared, and an audit hook REFUSES any attempt
    to open the real .env (and records it, so the test that tried fails).
 """
@@ -21,13 +21,15 @@ import mongomock
 import mongomock.collection
 import pytest
 
+import autotrade.config
 from autotrade.config import Settings, get_settings
 from autotrade.db import mongo
 from autotrade.settings_summary import known_env_names
 
 REAL_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 SETTINGS_ENV_PREFIXES = ("ANGEL_", "MONGODB_", "TELEGRAM_", "OPTIONS_", "ALERTS_", "STRATEGY_",
-                         "HISTORY_", "PAPER_", "EXECUTION_", "BROKER_", "CATCH_UP_", "STALL_")
+                         "HISTORY_", "PAPER_", "EXECUTION_", "BROKER_", "CATCH_UP_", "STALL_",
+                         "PANEL_", "BOT_")
 
 
 class RealEnvFileRead(RuntimeError):
@@ -83,6 +85,8 @@ def _isolate_from_real_settings(monkeypatch):
     for name in settings_env_names():
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setitem(Settings.model_config, "env_file", None)
+    # ... and never the real config/settings.json (tests that need one use tmp_path).
+    monkeypatch.setattr(autotrade.config, "SETTINGS_FILE", None)
     get_settings.cache_clear()
     reads_before = len(REAL_ENV_GUARD.reads)
     yield

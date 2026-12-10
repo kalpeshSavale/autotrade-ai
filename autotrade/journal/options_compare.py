@@ -108,6 +108,22 @@ def format_comparison(c: Comparison) -> str:
             out.append(f"WARNING: {SHORT_NAMES[s.track]} has only {n} closed trade(s) — fewer than "
                        f"{MIN_TRADES}. Not statistically meaningful yet.")
 
+    rows = comparison_rows(c)
+    width = 30
+    header = f"  {'':<{width}} {SHORT_NAMES[a.track]:>20} {SHORT_NAMES[b.track]:>20}"
+    out += [header, "  " + "-" * (len(header) - 2)]
+    out += [f"  {label:<{width}} {x:>20} {y:>20}" for label, x, y in rows]
+    out.append("  EXIT REASONS (count, % of the track's trades)")
+    reasons = exit_reason_rows(c)
+    out += [f"    {label:<{width - 2}} {x:>20} {y:>20}" for label, x, y in reasons]
+    if not reasons:
+        out.append("    no closed trades in this period")
+    return "\n".join(out)
+
+
+def comparison_rows(c: Comparison) -> list[tuple[str, str, str]]:
+    """(measure, options_c, options_c3) rows: used by the text report and the control panel."""
+    a, b = (c.stats[t] for t in COMPARED)
     rows: list[tuple[str, str, str]] = []
 
     def row(label: str, fn: Any) -> None:
@@ -140,19 +156,19 @@ def format_comparison(c: Comparison) -> str:
     row("Avg MAE (worst move against)", mae_avg)
     row("Worst MAE", mae_worst)
 
+    return rows
+
+
+def exit_reason_rows(c: Comparison) -> list[tuple[str, str, str]]:
+    """(exit reason, options_c "count (%)", options_c3 "count (%)"), most frequent first."""
+    a, b = (c.stats[t] for t in COMPARED)
     reasons = sorted(set(a.exit_reasons) | set(b.exit_reasons),
                      key=lambda r: -(a.exit_reasons[r] + b.exit_reasons[r]))
-    width = 30
-    header = f"  {'':<{width}} {SHORT_NAMES[a.track]:>20} {SHORT_NAMES[b.track]:>20}"
-    out += [header, "  " + "-" * (len(header) - 2)]
-    out += [f"  {label:<{width}} {x:>20} {y:>20}" for label, x, y in rows]
-    out.append("  EXIT REASONS (count, % of the track's trades)")
+    result = []
     for reason in reasons:
         cells = []
-        for s in (a, b):
-            n, total = s.exit_reasons[reason], len(s.trades)
+        for stats in (a, b):
+            n, total = stats.exit_reasons[reason], len(stats.trades)
             cells.append(f"{n} ({n / total * 100:.0f}%)" if total else "0")
-        out.append(f"    {EXIT_LABELS.get(reason, reason):<{width - 2}} {cells[0]:>20} {cells[1]:>20}")
-    if not reasons:
-        out.append("    no closed trades in this period")
-    return "\n".join(out)
+        result.append((EXIT_LABELS.get(reason, reason), cells[0], cells[1]))
+    return result

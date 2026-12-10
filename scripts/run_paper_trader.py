@@ -43,6 +43,10 @@ Robustness (10 Dec 2026 fixes):
   * a rate-limit answer from Angel One pauses ALL history requests for 3 minutes;
   * small mid-day gaps are filled one symbol at a time in the background;
   * "Bot STARTED" lists each track's P&L, trades, kill switch and open positions.
+
+Graceful stop (control panel): the trader looks for logs/stop_requested.flag every
+few seconds (and treats SIGTERM from `systemctl stop` the same way). It then stops
+cleanly, writes the final report and exits with code 0, so it is not restarted.
 """
 
 import argparse
@@ -64,6 +68,8 @@ from autotrade.alerts.monitor import AlertMonitor, LoopWatchdog  # noqa: E402
 from autotrade.alerts.startup_state import collect_startup_state  # noqa: E402
 from autotrade.broker.rate_limit_breaker import RateLimitBreaker  # noqa: E402
 from autotrade.console import install_nonblocking_console, restore_console  # noqa: E402
+from autotrade.ops.stop_flag import (STOP_FLAG_NAME, StopFlag, StopRequested, StopWatcher,  # noqa: E402
+                                     install_stop_signals)
 from autotrade.single_instance import (ALREADY_RUNNING_EXIT_CODE, AlreadyRunningError,  # noqa: E402
                                        SingleInstanceLock, is_running)
 from autotrade.alerts.telegram import create_notifier  # noqa: E402
@@ -94,6 +100,7 @@ from autotrade.reports.daily_report import (build_daily_report, format_daily_rep
                                             format_memory_summary)
 from autotrade.db.models import EQUITY_TRACK  # noqa: E402
 from autotrade.settings_summary import format_settings_summary, unknown_env_keys  # noqa: E402
+from autotrade.settings_store import field_sources, should_move  # noqa: E402
 from autotrade.setup_check import redact  # noqa: E402
 from autotrade.strategy.ema_vwap_rsi import EmaVwapRsiStrategy  # noqa: E402
 from autotrade.timeutils import ist_today, utc_now  # noqa: E402
@@ -101,6 +108,7 @@ from autotrade.timeutils import ist_today, utc_now  # noqa: E402
 LOG_DIR = Path("logs")
 STALL_EXIT_CODE = 4  # main loop stalled too long: exit so start_trading_day.ps1 restarts us
 GAP_FILL_SPACING_SECONDS = 2.0  # gentle catch-up: pause between two background requests
+LOOP_STATUS_FILE = "loop_status.json"  # main-loop / stall state for the control panel
 
 
 def setup_logging() -> Path:
@@ -122,6 +130,14 @@ def setup_logging() -> Path:
     logzero.loglevel(logging.WARNING)
     install_log_redaction()  # every handler now masks tokens/passwords
     return log_file
+
+
+def env_settings_to_move() -> list[str]:
+    """Non-secret settings still in .env (shown as a "move to settings.json" note). Never raises."""
+    try:
+        return should_move(field_sources())
+    except Exception:  # noqa: BLE001 - only a hint
+        return []
 
 
 def final_report(repos: Repositories | None, guard: DbGuard | None, executor: object,
@@ -204,19 +220,28 @@ def main(argv: list[str] | None = None) -> int:
     instance = SingleInstanceLock(LOG_DIR / "paper_trader.lock")
     try:
         try:
-            instance.acquire()
+            instance.acquire(retries=5)  # a panel status look must not block us
         except AlreadyRunningError as exc:
             print(f"{exc} Not starting a second copy.")
             return ALREADY_RUNNING_EXIT_CODE
+        # An OLD stop flag (earlier run) must not stop this start; a fresh one (Stop
+        # pressed in the control panel while we were starting) is respected.
+        flag = StopFlag(LOG_DIR / STOP_FLAG_NAME)
+        flag.clear_if_stale()
+        watcher = StopWatcher(flag)
         try:
-            return run(quickedit_off)
+            with install_stop_signals(watcher):  # SIGTERM (systemctl stop) = graceful stop
+                return run(quickedit_off, watcher)
         finally:
+            if watcher.event.is_set():
+                flag.clear()  # the stop request has been carried out
             instance.release()
     finally:
         restore_console(console_out, console_err)
 
 
-def run(quickedit_off: bool) -> int:
+def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
+    watcher = watcher or StopWatcher(StopFlag(LOG_DIR / STOP_FLAG_NAME))
     log_file = setup_logging()
     logging.getLogger(__name__).info("Console: QuickEdit %s; screen output is non-blocking",
                                      "switched OFF" if quickedit_off else "unchanged (not a console?)")
@@ -227,7 +252,7 @@ def run(quickedit_off: bool) -> int:
 
     settings = get_settings()  # stops here if EXECUTION_MODE is not "paper"
     install_log_redaction(settings)
-    print(format_settings_summary(settings, unknown_env_keys()))
+    print(format_settings_summary(settings, unknown_env_keys(), env_settings_to_move()))
     print("=" * 72)
     now = utc_now()
     if is_weekend(now):
@@ -277,6 +302,7 @@ def run(quickedit_off: bool) -> int:
         reporter.audit_log = repos.audit_log
         reporter.info(f"Paper trader starting (MongoDB '{settings.mongodb_db}' connected)")
 
+        watcher.raise_if_stopped()
         print("Logging in to Angel One (read-only)...")
         session = login(settings)
         scrip_rows = load_scrip_master()  # cached once per day; shared by both tracks
@@ -328,7 +354,12 @@ def run(quickedit_off: bool) -> int:
                   if settings.catch_up_background_under_minutes > 0 else None)
         print(f"Warming up indicators ({len(instruments)} symbols): MongoDB first, then only "
               f"missing candles from Angel One...")
-        result = warm_up(engine, fetcher, instruments, utc_now(), reporter, progress=print,
+        def progress(line: str) -> None:  # the warm-up prints often: a good moment to look
+            print(line)
+            watcher.raise_if_stopped()
+
+        watcher.raise_if_stopped()
+        result = warm_up(engine, fetcher, instruments, utc_now(), reporter, progress=progress,
                          defer_under=gentle)
         recorder.loaded([i.symbol for i in instruments], list(result.failed))
         # Background loader: failed warm-ups AND small gaps, one symbol at a time,
@@ -363,8 +394,10 @@ def run(quickedit_off: bool) -> int:
                            warmup_retrier=retrier,
                            side_tracks=[t for t in (options, options_c3) if t is not None],
                            exit_thread=True)  # prices + exits on their own thread
-        wait_for_market_open(utc_now, time.sleep, reporter,
-                             heartbeat=lambda at: live.write_heartbeat(at, "waiting_for_open"))
+        if not wait_for_market_open(utc_now, time.sleep, reporter,
+                                    heartbeat=lambda at: live.write_heartbeat(at, "waiting_for_open"),
+                                    should_stop=watcher.should_stop):
+            raise StopRequested(watcher.reason or "stop requested")
         aggregator.started_at = utc_now()
         # Stall monitor: no main-loop progress for STALL_ALERT_SECONDS -> thread dump,
         # alert with the main thread's top frame, NEW ENTRIES BLOCKED (exits keep running).
@@ -372,7 +405,8 @@ def run(quickedit_off: bool) -> int:
             alerts, stuck_after=timedelta(seconds=settings.stall_alert_seconds), dump_dir=LOG_DIR,
             main_thread_id=threading.main_thread().ident,
             exit_after=timedelta(minutes=settings.stall_exit_minutes) if settings.stall_exit_minutes else None,
-            on_exit=lambda why: exit_after_stall(why, alerts, notifier, guard))
+            on_exit=lambda why: exit_after_stall(why, alerts, notifier, guard),
+            status_file=LOG_DIR / LOOP_STATUS_FILE)
         engine.executor.risk.loop_status = watchdog
         for side in (options, options_c3):
             if side is not None:
@@ -382,9 +416,14 @@ def run(quickedit_off: bool) -> int:
         watchdog.start()
         reporter.info("Connecting to the live price feed. One line per 5-minute candle batch follows. "
                       "Press Ctrl+C to stop.")
-        stop_reason = live.run(utc_now)
+        stop_reason = live.run(utc_now, should_stop=watcher.should_stop)
+        if stop_reason == "stop requested":
+            stop_reason = watcher.reason or stop_reason
     except KeyboardInterrupt:
         stop_reason = "Ctrl+C pressed"
+    except StopRequested as exc:
+        stop_reason = str(exc) or "stop requested"
+        print(f"Stopping: {stop_reason}.")
     except LoginError as exc:
         stop_reason, failed = "login failed", True
         alerts.login_failed(short_error(exc))
