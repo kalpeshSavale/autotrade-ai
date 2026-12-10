@@ -1,8 +1,12 @@
 """Read-only historical candle download via ReadOnlyGateway.
 
 * Rate limited per second AND per minute (default: 2/second, 90/minute).
-* Retries failed requests with increasing waits (1s, 2s, 4s, ...); when Angel
-  One says "exceeding access rate" the waits are longer (5s, 10s, 20s, ...).
+* Retries failed requests (network errors, broker errors) with increasing
+  waits (1s, 2s, 4s, ...).
+* When Angel One says "exceeding access rate" / "AB1021 Too many requests",
+  there is NO retry: the rate-limit circuit breaker (rate_limit_breaker.py)
+  pauses ALL history requests for 3 minutes and then resumes slowly. Requests
+  during the pause fail at once (RateLimitPaused) without contacting Angel One.
 * Long date ranges are split into chunks Angel One accepts.
 * Returns a pandas DataFrame with timestamps in UTC.
 """
@@ -17,6 +21,8 @@ from typing import Any, Callable
 import pandas as pd
 
 from autotrade.broker.instruments import Instrument
+from autotrade.broker.rate_limit_breaker import RateLimitBreaker, RateLimitPaused
+from autotrade.broker.rate_limit_breaker import is_rate_limit_error as is_rate_limit_error  # re-export
 from autotrade.broker.rate_limiter import MultiWindowRateLimiter, RateLimiter
 from autotrade.broker.readonly_gateway import ReadOnlyGateway
 from autotrade.errors import LiveTradingDisabledError
@@ -41,7 +47,6 @@ ANGEL_TIME_FORMAT = "%Y-%m-%d %H:%M"  # Angel expects IST in this format
 
 DEFAULT_PER_SECOND = 2
 DEFAULT_PER_MINUTE = 90
-RATE_LIMIT_BACKOFF_SECONDS = 5.0
 
 
 class CandleFetchError(RuntimeError):
@@ -52,11 +57,6 @@ def history_rate_limiter(per_second: int = DEFAULT_PER_SECOND,
                          per_minute: int = DEFAULT_PER_MINUTE) -> MultiWindowRateLimiter:
     """One limiter for ALL historical-candle requests (warm-up, catch-up, retries)."""
     return MultiWindowRateLimiter([(per_second, 1.0), (per_minute, 60.0)])
-
-
-def is_rate_limit_error(exc: BaseException) -> bool:
-    text = str(exc).lower()
-    return "access rate" in text or "rate limit" in text or "too many requests" in text
 
 
 def empty_candle_frame() -> pd.DataFrame:
@@ -96,14 +96,18 @@ class CandleFetcher:
         max_retries: int = 3,
         backoff_seconds: float = 1.0,
         sleep: Callable[[float], None] = time.sleep,
+        breaker: RateLimitBreaker | None = None,
     ) -> None:
         self._gateway = gateway
         self._limiter = rate_limiter or history_rate_limiter()
+        # ONE breaker for every history request of this fetcher (warm-up, catch-up, retries).
+        self.breaker = breaker or RateLimitBreaker(sleep=sleep)
         self._max_retries = max_retries
         self._backoff = backoff_seconds
         self._sleep = sleep
 
     def _request_once(self, params: dict[str, str]) -> list[list[Any]]:
+        self.breaker.before_request()  # raises RateLimitPaused during a pause
         self._limiter.acquire()
         response = self._gateway.get_candle_data(dict(params))
         if not isinstance(response, dict):
@@ -121,14 +125,19 @@ class CandleFetcher:
                 return self._request_once(params)
             except LiveTradingDisabledError:
                 raise  # safety errors are never retried
+            except RateLimitPaused as exc:  # a pause is running: do not knock at all
+                raise CandleFetchError(f"Angel One rate limit: {exc}") from exc
             except Exception as exc:  # network errors, broker errors, rate limit
+                if is_rate_limit_error(exc):  # never retried: pause everything instead
+                    self.breaker.trip(str(exc))
+                    raise CandleFetchError(
+                        f"Angel One rate limit ({exc}); history requests paused for "
+                        f"{int(self.breaker.seconds_left())}s") from exc
                 if attempt == attempts:
                     raise CandleFetchError(
                         f"Candle fetch failed after {attempts} attempts: {exc}"
                     ) from exc
                 wait = self._backoff * (2 ** (attempt - 1))
-                if is_rate_limit_error(exc):
-                    wait = max(wait, RATE_LIMIT_BACKOFF_SECONDS * (2 ** (attempt - 1)))
                 logger.warning("Candle fetch attempt %d failed (%s); retrying in %.1fs",
                                attempt, exc, wait)
                 self._sleep(wait)

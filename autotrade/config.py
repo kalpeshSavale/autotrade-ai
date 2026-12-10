@@ -35,7 +35,15 @@ OPTIONS_FIELDS = (
     "options_brokerage_per_order", "options_stt_sell_pct", "options_exchange_txn_pct",
     "options_sebi_fee_per_crore", "options_stamp_duty_buy_pct", "options_gst_pct",
     "options_charges_verified", "options_risk_free_rate_pct",
-    "options_c3_enabled", "options_c3_capital",
+    "options_c3_enabled", "options_c3_capital", "options_sl_slippage_buffer_pct",
+)
+
+# Robustness settings (timeouts, rate-limit pause, stall handling). Blank = default.
+ROBUSTNESS_FIELDS = (
+    "broker_timeout_seconds", "mongodb_server_selection_timeout_ms", "mongodb_connect_timeout_ms",
+    "mongodb_socket_timeout_ms", "history_rate_limit_pause_seconds",
+    "history_resume_interval_seconds", "history_resume_window_seconds",
+    "catch_up_background_under_minutes", "stall_alert_seconds", "stall_exit_minutes",
 )
 
 # Telegram alerts (optional). A blank value means "not set".
@@ -165,6 +173,32 @@ class Settings(BaseSettings):
     options_c3_enabled: bool = False
     options_c3_capital: float = Field(default=200_000.0, gt=0)  # rupees, its own paper capital
 
+    # --- Pre-entry worst-case check (options_c only; options_c3 never runs it) ---
+    # A stop-loss exit can fill WORSE than the stop price (10 Dec 2026: stop 160.95, filled
+    # 160.10 = Rs 55 extra on Rs 250). The worst case of a new trade therefore adds this
+    # margin, as a % of the stop amount: 20 -> Rs 250 stop + Rs 50 margin + charges.
+    options_sl_slippage_buffer_pct: float = Field(default=20.0, ge=0, le=200)
+
+    # --- Network timeouts and stall handling (10 Dec 2026 fixes) ---
+    # Every Angel One REST call (login, LTP, candles) gives up after this many seconds.
+    broker_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
+    mongodb_server_selection_timeout_ms: int = Field(default=5_000, ge=500, le=60_000)
+    mongodb_connect_timeout_ms: int = Field(default=5_000, ge=500, le=60_000)
+    mongodb_socket_timeout_ms: int = Field(default=10_000, ge=1_000, le=120_000)
+    # "Access denied because of exceeding access rate" / AB1021: pause ALL history
+    # requests this long, then resume slowly (one request per interval for a while).
+    history_rate_limit_pause_seconds: float = Field(default=180.0, ge=10, le=1800)
+    history_resume_interval_seconds: float = Field(default=3.0, ge=0, le=60)
+    history_resume_window_seconds: float = Field(default=120.0, ge=0, le=1800)
+    # Mid-day gaps shorter than this are filled from live ticks + one symbol at a
+    # time in the background (no bulk history download for all symbols).
+    catch_up_background_under_minutes: int = Field(default=30, ge=0, le=375)
+    # Main loop without progress for this long: thread dump + alert + new entries blocked.
+    stall_alert_seconds: int = Field(default=60, ge=10, le=600)
+    # ... and after this many minutes the trader exits with an error so the daily start
+    # script restarts it (0 = never). Open positions are reloaded from MongoDB.
+    stall_exit_minutes: int = Field(default=10, ge=0, le=120)
+
     @model_validator(mode="after")
     def _check_time_order(self) -> "Settings":
         if not self.entry_start_time < self.entry_end_time < self.square_off_time:
@@ -197,7 +231,7 @@ class Settings(BaseSettings):
         "strategy_volume_avg_period", "strategy_rsi_long_min", "strategy_rsi_long_max",
         "strategy_rsi_short_min", "strategy_rsi_short_max", "strategy_volume_multiplier",
         "strategy_warmup_bars", "allow_short",
-        *RISK_AND_COST_FIELDS, *OPTIONS_FIELDS, *ALERT_FIELDS,
+        *RISK_AND_COST_FIELDS, *OPTIONS_FIELDS, *ALERT_FIELDS, *ROBUSTNESS_FIELDS,
         mode="before",
     )
     @classmethod

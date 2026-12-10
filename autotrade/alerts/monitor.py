@@ -9,29 +9,34 @@ Two parts:
     - the options track being switched off for the day (options_c and the
       options_c3 experiment, each separately),
     - symbols whose warm-up still fails after several background retries.
-* `LoopWatchdog` runs in its own thread. If the main loop has not called
-  `beat()` for more than 2 minutes, it sends "main loop stuck" (and
-  "resolved" when the loop is moving again).
+* `LoopWatchdog` (the stall monitor) runs in its own thread. If the main loop
+  has not called `beat()` for more than 60 seconds, it writes a thread dump to
+  logs\\stall_<timestamp>.log, sends "main loop stuck" with the main thread's
+  top frame, and blocks new entries ("resolved" when the loop moves again).
 Both catch every error: alerts must never disturb trading.
 """
 
 from __future__ import annotations
 
+import faulthandler
 import logging
+import sys
 import threading
+import traceback
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Callable
 
 from autotrade.alerts.manager import AlertManager
 from autotrade.db.models import EQUITY_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK
 from autotrade.engine.market_hours import market_close_at, market_open_at
-from autotrade.timeutils import ensure_utc, utc_now
+from autotrade.timeutils import IST, ensure_utc, utc_now
 
 logger = logging.getLogger(__name__)
 
 FEED_DOWN_AFTER = timedelta(minutes=2)
 FEED_SILENT_AFTER = timedelta(seconds=60)  # no ticks for this long counts as "not OK"
-LOOP_STUCK_AFTER = timedelta(minutes=2)
+LOOP_STUCK_AFTER = timedelta(seconds=60)
 WARMUP_FAILING_ATTEMPTS = 3
 
 
@@ -155,26 +160,68 @@ class AlertMonitor:
                                  track=EQUITY_TRACK)
 
 
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _is_project_file(filename: str) -> bool:
+    path = str(Path(filename).resolve())
+    return (path.startswith(str(PROJECT_ROOT)) and "site-packages" not in path
+            and ".venv" not in path)
+
+
+def _frame_text(frame: traceback.FrameSummary) -> str:
+    return f"{Path(frame.filename).name}:{frame.lineno} in {frame.name}"
+
+
 class LoopWatchdog:
-    """Background thread: alerts if the main loop stops calling beat() for > 2 minutes."""
+    """Stall monitor (background thread) for the main loop.
+
+    The main loop calls beat() about twice a second. If it has not done so for
+    `stuck_after` (STALL_ALERT_SECONDS, 60 s):
+      * every thread's stack is written to logs\\stall_<timestamp>.log (faulthandler),
+      * a Telegram alert says where the main thread is stuck (its top frame),
+      * `available` turns False: the risk manager then blocks NEW ENTRIES. Exits keep
+        running on the tick thread.
+    When the loop moves again: "RESOLVED" and entries are allowed again.
+    If the stall lasts `exit_after` (STALL_EXIT_MINUTES, 10 min), `on_exit` is called
+    (the trader saves what it can and exits with an error, so the daily start script
+    restarts it; open paper positions are reloaded from MongoDB)."""
 
     def __init__(
         self,
         alerts: AlertManager,
         clock: Callable[[], datetime] = utc_now,
         stuck_after: timedelta = LOOP_STUCK_AFTER,
-        check_every: float = 15.0,
+        check_every: float = 5.0,
+        dump_dir: Path | None = None,
+        main_thread_id: int | None = None,
+        exit_after: timedelta | None = None,
+        on_exit: Callable[[str], Any] | None = None,
     ) -> None:
         self.alerts = alerts
         self.clock = clock
         self.stuck_after = stuck_after
         self.check_every = check_every
+        self.dump_dir = dump_dir
+        self.main_thread_id = main_thread_id if main_thread_id is not None else threading.main_thread().ident
+        self.exit_after = exit_after
+        self.on_exit = on_exit
         self.last_beat: datetime | None = None
+        self.stalled = False
+        self.last_dump: Path | None = None
+        self.last_top_frame: str = ""
+        self._exit_called = False
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     def beat(self, now: datetime | None = None) -> None:
         self.last_beat = ensure_utc(now or self.clock())
+
+    @property
+    def available(self) -> bool:
+        """False while the main loop is stalled (new entries blocked)."""
+        last = self.last_beat
+        return last is None or ensure_utc(self.clock()) - last <= self.stuck_after
 
     def check(self, now: datetime | None = None) -> None:
         last = self.last_beat
@@ -183,11 +230,55 @@ class LoopWatchdog:
         now = ensure_utc(now or self.clock())
         quiet = now - last
         if quiet > self.stuck_after:
-            self.alerts.problem("main_loop", "Main loop STUCK (heartbeat problem)", [
-                f"No progress for {int(quiet.total_seconds() // 60)} minutes. Stop-loss/target "
-                f"checks may not be running. Check the trader window and the log file."])
+            if not self.stalled:
+                self.stalled = True
+                self.last_top_frame = self.main_top_frame()
+                self.last_dump = self.dump_threads(now)
+            seconds = int(quiet.total_seconds())
+            self.alerts.problem("main_loop", "Main loop STUCK (no progress)", [
+                f"No progress for {seconds // 60}m {seconds % 60}s.",
+                f"Main thread is at: {self.last_top_frame or 'unknown'}",
+                f"Thread dump: {self.last_dump}" if self.last_dump else "",
+                "NEW ENTRIES BLOCKED. Stop-loss/target/time-stop exits keep running on the tick thread."])
+            if (self.exit_after is not None and self.on_exit is not None and not self._exit_called
+                    and quiet >= self.exit_after):
+                self._exit_called = True
+                self.on_exit(f"main loop stalled for {seconds // 60} minutes at {self.last_top_frame}")
         else:
-            self.alerts.resolved("main_loop", ["The main loop is running again."])
+            if self.stalled:
+                self.stalled = False
+            self.alerts.resolved("main_loop", ["The main loop is running again; new entries allowed."])
+
+    def main_top_frame(self) -> str:
+        """'file.py:123 in function' of the main thread's innermost frame, plus the
+        innermost frame in OUR code if the top is inside Python or a library."""
+        frame = sys._current_frames().get(self.main_thread_id)  # noqa: SLF001
+        if frame is None:
+            return "unknown"
+        stack = traceback.extract_stack(frame)
+        top = stack[-1]
+        text = _frame_text(top)
+        ours = next((f for f in reversed(stack) if _is_project_file(f.filename)), None)
+        if ours is not None and ours is not top:
+            text += f" (in our code: {_frame_text(ours)})"
+        return text
+
+    def dump_threads(self, now: datetime) -> Path | None:
+        """Write every thread's stack to logs\\stall_<timestamp>.log. Never raises."""
+        if self.dump_dir is None:
+            return None
+        try:
+            self.dump_dir.mkdir(parents=True, exist_ok=True)
+            path = self.dump_dir / f"stall_{ensure_utc(now).astimezone(IST):%Y%m%d_%H%M%S}.log"
+            with path.open("w", encoding="utf-8") as handle:
+                handle.write(f"Main loop stalled; last progress at {self.last_beat}; dump at {now}.\n"
+                             f"Main thread top frame: {self.last_top_frame}\n\n")
+                handle.flush()
+                faulthandler.dump_traceback(file=handle, all_threads=True)
+            return path
+        except Exception as exc:  # noqa: BLE001 - diagnostics must never disturb trading
+            logger.warning("Could not write the stall thread dump: %s", exc)
+            return None
 
     def start(self) -> None:
         if self._thread is None:

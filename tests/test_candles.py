@@ -68,16 +68,29 @@ def test_fetch_sends_correct_params_in_ist() -> None:
     assert limiter.calls == 1
 
 
-def test_retries_then_succeeds_with_backoff() -> None:
-    rate_limited = {"status": False, "message": "Access denied because of exceeding access rate",
-                    "errorcode": "AB1004", "data": None}
-    fetcher, client, sleeps, limiter = make_fetcher([ConnectionError("reset"), rate_limited, OK])
+def test_retries_network_errors_with_backoff() -> None:
+    fetcher, client, sleeps, limiter = make_fetcher([ConnectionError("reset"), ConnectionError("reset"), OK])
     frame = fetcher.fetch(RELIANCE, START, END)
     assert len(frame) == 2
     assert client.getCandleData.call_count == 3
-    # The 2nd failure says "exceeding access rate": that waits longer (5 s x 2) than a plain error.
-    assert sleeps == [1.0, 10.0]
+    assert sleeps == [1.0, 2.0]
     assert limiter.calls == 3  # every attempt is rate limited
+
+
+def test_rate_limit_answer_is_not_retried_and_pauses_all_history_requests() -> None:
+    """10 Dec 2026: "exceeding access rate" was retried 4 times per symbol, which kept
+    the block going. Now the first such answer trips the breaker: no retry, and the
+    next request fails at once WITHOUT contacting Angel One."""
+    rate_limited = {"status": False, "message": "Access denied because of exceeding access rate",
+                    "errorcode": "AB1004", "data": None}
+    fetcher, client, sleeps, _ = make_fetcher([rate_limited, OK, OK])
+    with pytest.raises(cd.CandleFetchError, match="rate limit"):
+        fetcher.fetch(RELIANCE, START, END)
+    assert client.getCandleData.call_count == 1 and sleeps == []
+    assert fetcher.breaker.is_open()
+    with pytest.raises(cd.CandleFetchError, match="paused"):
+        fetcher.fetch(RELIANCE, START, END)
+    assert client.getCandleData.call_count == 1  # refused locally
 
 
 def test_gives_up_after_max_retries() -> None:

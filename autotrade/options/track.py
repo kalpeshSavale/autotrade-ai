@@ -60,7 +60,7 @@ from autotrade.options.profiles import EXPERIMENT_NOTE, OPTIONS_C, OptionsProfil
 from autotrade.options.quotes import Quote, parse_message
 from autotrade.options.snapshot import market_snapshot, signal_snapshot
 from autotrade.risk.loss_precheck import worst_case_check
-from autotrade.risk.risk_manager import RiskManager
+from autotrade.risk.risk_manager import LOOP_STALLED_REASON, RiskManager
 from autotrade.strategy.ema_vwap_rsi import EmaVwapRsiConfig, EmaVwapRsiStrategy
 from autotrade.timeutils import IST, ensure_utc, ist_today
 
@@ -170,6 +170,7 @@ class OptionsTrack:
                 self.reporter.info(f"{self.tag} restart: reloaded open paper position {contract.trading_symbol} "
                                    f"x{p.quantity} @ {p.avg_price:.2f}")
             break  # at most one
+        self._enforce_daily_limit(now)
         extra = f" — {EXPERIMENT_NOTE}" if self.profile.experiment else ""
         self.reporter.info(
             f"{self.tag} track ready{extra}: signals from {self.future_symbol}; options expiry "
@@ -224,8 +225,24 @@ class OptionsTrack:
             if self.risk.manual_kill_switch_active():
                 self._request_exit("KILL_SWITCH", now)
                 self._drop_pending("manual kill switch is ON")
+        self._enforce_daily_limit(now)
         self._clock_exits(now)
         self._try_fill_entry(now)
+
+    def exit_step(self, now: datetime) -> None:
+        """Exit checks only (time stop, 15:15, daily loss, pending exits). Called by the
+        tick thread, so exits keep working even while the main loop is busy or stuck."""
+        now = ensure_utc(now)
+        self._enforce_daily_limit(now)
+        self._clock_exits(now)
+
+    def _enforce_daily_limit(self, now: datetime) -> None:
+        """The daily stop fires whenever today's booked loss reached the limit, whatever
+        caused it (a stop-loss that filled badly, a restart, a missed check ...)."""
+        if self.daily_max_loss is None or self.stopped_reason:
+            return  # options_c3 has no daily limit
+        if self.executor.realised_pnl_today <= -self.daily_max_loss:
+            self._stop_for_day(f"loss {rupees(self.executor.realised_pnl_today, True)} after charges", now)
 
     # ------------------------------------------------------------ signals
 
@@ -293,6 +310,8 @@ class OptionsTrack:
             return "manual kill switch is ON (system_state.kill_switch)"
         if not self.risk.database_ok():
             return "MongoDB is unavailable: new entries are blocked"
+        if not self.risk.loop_ok():
+            return LOOP_STALLED_REASON
         if self.executor.position is not None:
             return f"max 1 open options position (holding {self.executor.position.contract.trading_symbol})"
         if self.pending_exit is not None:
@@ -380,7 +399,8 @@ class OptionsTrack:
         if stop is None or self.daily_max_loss is None:
             return None
         check = worst_case_check("LONG", fill, stop, quantity, self.executor.realised_pnl_today,
-                                 self.daily_max_loss, self.executor.rates, self.settings.options_slippage_pct)
+                                 self.daily_max_loss, self.executor.rates, self.settings.options_slippage_pct,
+                                 stop_buffer_pct=self.settings.options_sl_slippage_buffer_pct)
         return check.reason() if check.blocked else None
 
     def _skip(self, signal: Signal, reason: str, at: datetime) -> None:

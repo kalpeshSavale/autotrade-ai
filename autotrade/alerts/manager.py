@@ -27,11 +27,13 @@ from autotrade.alerts.telegram import DisabledNotifier, Notifier
 from autotrade.db.models import EQUITY_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK
 from autotrade.engine.market_hours import ist_clock
 from autotrade.engine.reporter import rupees
-from autotrade.timeutils import ensure_utc, utc_now
+from autotrade.risk.loss_precheck import PRECHECK_WORDS
+from autotrade.timeutils import ensure_utc, ist_today, utc_now
 
 logger = logging.getLogger(__name__)
 
 PROBLEM_REPEAT = timedelta(minutes=10)
+BLOCKED_REPEAT = timedelta(minutes=30)  # "entry blocked by the pre-check": at most this often
 SYSTEM = "System"
 TRACK_LABELS = {EQUITY_TRACK: "Equity (A)", OPTIONS_TRACK: "Options (C)",
                 OPTIONS_C3_TRACK: "Options C3 (EXPERIMENT, no SL)"}
@@ -64,6 +66,11 @@ class AlertManager:
         self._lock = threading.Lock()
         # key -> (title, first seen, last sent)
         self._problems: dict[str, tuple[str, datetime, datetime]] = {}
+        # (track, day) -> (entries blocked by the pre-check, last alert time)
+        self._blocked: dict[tuple[str, Any], tuple[int, datetime]] = {}
+        # kill-switch alerts already sent: (kind, track, day). Stops the start-up alert
+        # and the monitor from reporting the same kill switch twice.
+        self._kill_sent: set[tuple[str, str, Any]] = set()
 
     @classmethod
     def from_settings(cls, settings: Any, notifier: Notifier, **kwargs: Any) -> "AlertManager":
@@ -120,7 +127,9 @@ class AlertManager:
 
     # ------------------------------------------------------------ start / stop
 
-    def started(self, settings: Any, tracks: list[str]) -> None:
+    def started(self, settings: Any, tracks: list[str], states: list[Any] | None = None) -> None:
+        """"Bot STARTED". `states` (alerts/startup_state.py): per track, today's P&L after
+        charges, trades, kill switch and open positions, as reloaded from MongoDB."""
         s = settings
         lines = [f"Mode: {s.execution_mode.upper()} (simulation only, no real orders)",
                  f"Equity capital: {rupees(s.paper_capital)}"]
@@ -131,7 +140,20 @@ class AlertManager:
                          f"(EXPERIMENT: no stop-loss, no daily limit, paper only)")
         lines.append("Tracks: " + ", ".join(track_label(t) for t in tracks))
         lines.append(f"Trade alerts: {'ON' if self.trades else 'OFF'}")
+        for state in states or []:
+            lines.extend(["", *state.lines()])
         self.send("Bot STARTED", lines)
+
+    def startup_kill_switches(self, states: list[Any]) -> int:
+        """Right after start-up: a kill switch that is ALREADY on is reported at once.
+        Returns how many alerts were sent."""
+        sent = 0
+        for state in states:
+            if state.kill_switch and self.kill_switch(
+                    state.kill_kind, state.kill_track, {state.track: state.net_pnl},
+                    f"Already ON at start-up: {state.kill_switch}. No new entries for this track today."):
+                sent += 1
+        return sent
 
     def stopped(self, reason: str, error: bool, pnl: dict[str, float] | None = None) -> None:
         lines = [f"Reason: {reason}"]
@@ -157,13 +179,41 @@ class AlertManager:
             f"Error: {error}",
             "Check the ANGEL_* values in .env (or run scripts\\check_setup.py), then start again."])
 
-    def kill_switch(self, kind: str, track: str, pnl: dict[str, float], detail: str = "") -> None:
-        """kind: 'manual' or 'daily loss limit'."""
+    def kill_switch(self, kind: str, track: str, pnl: dict[str, float], detail: str = "") -> bool:
+        """kind: 'manual' or 'daily loss limit'. Sent once per kind, track and day."""
+        key = (kind, track, ist_today(ensure_utc(self.clock())))
+        with self._lock:
+            if key in self._kill_sent:
+                return False
+            self._kill_sent.add(key)
         lines = [detail] + [f"{track_label(t)} P&L today: {rupees(v, True)} after charges"
                             for t, v in pnl.items()]
         self.send(f"KILL SWITCH ON ({kind})", lines, track)
+        return True
+
+    def entry_blocked(self, track: str, reason: str) -> bool:
+        """A new entry was SKIPPED by the pre-entry worst-case daily loss check.
+        Deduplicated: the first block of the day per track is sent at once; more blocks
+        are only counted, with a reminder at most every 30 minutes."""
+        now = ensure_utc(self.clock())
+        key = (track, ist_today(now))
+        with self._lock:
+            count, last = self._blocked.get(key, (0, None))
+            count += 1
+            send = last is None or now - last >= BLOCKED_REPEAT
+            self._blocked[key] = (count, now if send else last)  # type: ignore[assignment]
+        if not send:
+            return False
+        title = "New entry BLOCKED by the daily loss pre-check"
+        if count > 1:
+            title += f" ({count} entries blocked today)"
+        self.send(title, [reason, "Open positions are not affected. The track stays on; only "
+                                  "entries that could break the daily max loss are skipped."], track, now)
+        return True
 
     def kill_switch_off(self) -> None:
+        with self._lock:
+            self._kill_sent = {k for k in self._kill_sent if k[0] != "manual"}
         self.send("Manual kill switch is OFF again", ["New entries are allowed again (within the "
                                                      "normal limits)."])
 
@@ -175,11 +225,16 @@ class AlertManager:
     # ------------------------------------------------------------ trades
 
     def on_report(self, prefix: str, kind: str, line: str, details: dict[str, Any]) -> None:
-        """EventReporter listener: turns ENTRY/EXIT console events into messages."""
-        if not self.trades or kind not in ("entry", "exit"):
-            return
+        """EventReporter listener: turns ENTRY/EXIT console events into messages, and
+        reports entries blocked by the pre-entry worst-case check (always, even with
+        ALERTS_TRADES=false: it is a risk message)."""
         track = EVENT_TRACKS.get(prefix)
         if track is None:
+            return
+        if kind == "skipped" and PRECHECK_WORDS in str(details.get("reason", "")):
+            self.entry_blocked(track, str(details["reason"]))
+            return
+        if not self.trades or kind not in ("entry", "exit"):
             return
         try:
             if kind == "entry":

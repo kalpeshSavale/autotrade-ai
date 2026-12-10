@@ -38,10 +38,14 @@ class BrokerSession:
 
 def login(
     settings: Settings,
-    gateway_factory: Callable[[str], ReadOnlyGateway] = lambda key: ReadOnlyGateway(api_key=key),
+    gateway_factory: Callable[[str], ReadOnlyGateway] | None = None,
     totp_factory: Callable[[str], str] = lambda secret: pyotp.TOTP(secret).now(),
 ) -> BrokerSession:
-    """Log in through the read-only gateway. Raises LoginError on any problem."""
+    """Log in through the read-only gateway. Raises LoginError on any problem
+    (including no answer within BROKER_TIMEOUT_SECONDS)."""
+    if gateway_factory is None:
+        timeout = settings.broker_timeout_seconds
+        gateway_factory = lambda key: ReadOnlyGateway(api_key=key, timeout_seconds=timeout)  # noqa: E731
     missing = [k for k in missing_keys(settings) if k.startswith("ANGEL_")]
     if missing:
         raise LoginError(f"Missing in .env: {', '.join(missing)}")

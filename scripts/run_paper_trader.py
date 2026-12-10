@@ -29,12 +29,30 @@ are blocked, open paper positions are still managed (stop-loss, target,
 Press Ctrl+C at any time to stop cleanly (open paper positions are kept in
 MongoDB and picked up again when you restart the same day).
 A full log is written to logs\\paper_trader_<date>.log.
+
+Robustness (10 Dec 2026 fixes):
+  * only one trader at a time (logs\\paper_trader.lock); a second start exits with
+    "already running, PID x" (exit code 3). `--is-running` only checks;
+  * the console never blocks: QuickEdit is switched off and screen output goes
+    through a queue (a click in the window can no longer freeze the trader);
+  * every Angel One call has a time limit; MongoDB has short timeouts;
+  * live prices and ALL exits (stop-loss, target, time stop, 15:15) run on their own
+    tick thread; if the main loop makes no progress for 60 s a thread dump is written
+    to logs\\stall_<time>.log, a Telegram alert names where it is stuck, and new
+    entries are blocked; after 10 minutes the trader exits (code 4) to be restarted;
+  * a rate-limit answer from Angel One pauses ALL history requests for 3 minutes;
+  * small mid-day gaps are filled one symbol at a time in the background;
+  * "Bot STARTED" lists each track's P&L, trades, kill switch and open positions.
 """
 
+import argparse
 import logging
+import os
 import sys
+import threading
 import time
 from datetime import time as clock_time
+from datetime import timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -43,6 +61,11 @@ import logzero  # noqa: E402
 
 from autotrade.alerts.manager import ATLAS_HINT, AlertManager  # noqa: E402
 from autotrade.alerts.monitor import AlertMonitor, LoopWatchdog  # noqa: E402
+from autotrade.alerts.startup_state import collect_startup_state  # noqa: E402
+from autotrade.broker.rate_limit_breaker import RateLimitBreaker  # noqa: E402
+from autotrade.console import install_nonblocking_console, restore_console  # noqa: E402
+from autotrade.single_instance import (ALREADY_RUNNING_EXIT_CODE, AlreadyRunningError,  # noqa: E402
+                                       SingleInstanceLock, is_running)
 from autotrade.alerts.telegram import create_notifier  # noqa: E402
 from autotrade.broker.instruments import build_nse_equity_map, load_scrip_master  # noqa: E402
 from autotrade.broker.market_feed import MarketFeed  # noqa: E402
@@ -55,7 +78,7 @@ from autotrade.data.warmup import warmup_frame  # noqa: E402
 from autotrade.db import mongo  # noqa: E402
 from autotrade.db.guard import DbGuard, wait_for_database  # noqa: E402
 from autotrade.db.repositories import Repositories  # noqa: E402
-from autotrade.engine.catch_up import GapFiller, refresh_open_prices, warm_up  # noqa: E402
+from autotrade.engine.catch_up import GapFiller, gap_load, refresh_open_prices, warm_up  # noqa: E402
 from autotrade.engine.live_session import LiveSession, wait_for_market_open  # noqa: E402
 from autotrade.engine.market_hours import is_weekend, ist_datetime, market_close_at  # noqa: E402
 from autotrade.engine.reporter import EventReporter  # noqa: E402
@@ -76,6 +99,8 @@ from autotrade.strategy.ema_vwap_rsi import EmaVwapRsiStrategy  # noqa: E402
 from autotrade.timeutils import ist_today, utc_now  # noqa: E402
 
 LOG_DIR = Path("logs")
+STALL_EXIT_CODE = 4  # main loop stalled too long: exit so start_trading_day.ps1 restarts us
+GAP_FILL_SPACING_SECONDS = 2.0  # gentle catch-up: pause between two background requests
 
 
 def setup_logging() -> Path:
@@ -160,12 +185,41 @@ def wait_until(target_utc: object, max_seconds: float = 120) -> None:
         pass
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="AutoTrade AI live PAPER trader")
+    parser.add_argument("--is-running", action="store_true",
+                        help="only check whether a trader is running (exit code 3 if yes)")
+    args = parser.parse_args([] if argv is None else argv)
+    if args.is_running:
+        pid = is_running(LOG_DIR / "paper_trader.lock")
+        print(f"The paper trader is already running (PID {pid})." if pid else "No paper trader is running.")
+        return ALREADY_RUNNING_EXIT_CODE if pid else 0
+
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
     except AttributeError:
         pass
+    # Before logging is set up, so the screen log handler is non-blocking too.
+    quickedit_off, console_out, console_err = install_nonblocking_console()
+    instance = SingleInstanceLock(LOG_DIR / "paper_trader.lock")
+    try:
+        try:
+            instance.acquire()
+        except AlreadyRunningError as exc:
+            print(f"{exc} Not starting a second copy.")
+            return ALREADY_RUNNING_EXIT_CODE
+        try:
+            return run(quickedit_off)
+        finally:
+            instance.release()
+    finally:
+        restore_console(console_out, console_err)
+
+
+def run(quickedit_off: bool) -> int:
     log_file = setup_logging()
+    logging.getLogger(__name__).info("Console: QuickEdit %s; screen output is non-blocking",
+                                     "switched OFF" if quickedit_off else "unchanged (not a console?)")
     print("=" * 72)
     print(" AutoTrade AI — LIVE PAPER TRADER (simulation only, no real orders)")
     print(f" Log file: {log_file}")
@@ -189,7 +243,7 @@ def main() -> int:
     alerts = AlertManager.from_settings(settings, notifier)
     options_profiles = [p for p in (OPTIONS_C, OPTIONS_C3) if p.enabled(settings)]
     tracks = [EQUITY_TRACK] + [p.track for p in options_profiles]
-    alerts.started(settings, tracks)
+    # "Bot STARTED" is sent once today's state has been read from MongoDB (below).
 
     def database_event(event: str, info: dict) -> None:
         reporter.database_event(event, info)
@@ -245,6 +299,11 @@ def main() -> int:
         engine.journal, executor.run_id = journal, journal.run_id
         engine.start(utc_now())  # restart safety
         refresh_open_prices(engine, session.gateway, by_symbol)
+        # Telegram "Bot STARTED" with every track's P&L, trades, kill switch and open
+        # positions; a kill switch that is already ON is reported at once.
+        states = collect_startup_state(repos, settings, tracks, utc_now())
+        alerts.started(settings, tracks, states)
+        alerts.startup_kill_switches(states)
 
         square_off_at = ist_datetime(ist_today(now), settings.square_off_time)
         if utc_now() >= square_off_at:
@@ -254,18 +313,33 @@ def main() -> int:
             reporter.info("After 15:15 IST no new trades are taken. Stopping.")
             return 0
 
-        # ONE rate limiter for all history requests: warm-up, catch-up and retries.
+        # ONE rate limiter and ONE rate-limit breaker for all history requests:
+        # warm-up, catch-up, background retries and the options futures.
+        breaker = RateLimitBreaker(settings.history_rate_limit_pause_seconds,
+                                   settings.history_resume_interval_seconds,
+                                   settings.history_resume_window_seconds,
+                                   state_file=LOG_DIR / "history_rate_limit.json")
+        if breaker.is_open():
+            reporter.warning(f"Angel One history requests are still paused for "
+                             f"{int(breaker.seconds_left())}s (rate limit hit before this start)")
         fetcher = CandleFetcher(session.gateway, rate_limiter=history_rate_limiter(
-            settings.history_requests_per_second, settings.history_requests_per_minute))
+            settings.history_requests_per_second, settings.history_requests_per_minute), breaker=breaker)
+        gentle = (timedelta(minutes=settings.catch_up_background_under_minutes)
+                  if settings.catch_up_background_under_minutes > 0 else None)
         print(f"Warming up indicators ({len(instruments)} symbols): MongoDB first, then only "
               f"missing candles from Angel One...")
-        result = warm_up(engine, fetcher, instruments, utc_now(), reporter, progress=print)
+        result = warm_up(engine, fetcher, instruments, utc_now(), reporter, progress=print,
+                         defer_under=gentle)
         recorder.loaded([i.symbol for i in instruments], list(result.failed))
-        if result.failed:
-            retrier = WarmupRetrier([by_symbol[s] for s in result.failed],
-                                    load=lambda inst, at: warmup_frame(fetcher, inst, at),
-                                    stop_at=market_close_at(now))
-            retrier.start()
+        # Background loader: failed warm-ups AND small gaps, one symbol at a time,
+        # never while the rate-limit pause is on.
+        retrier = WarmupRetrier([by_symbol[s] for s in result.failed],
+                                load=lambda inst, at: warmup_frame(fetcher, inst, at),
+                                stop_at=market_close_at(now), paused=breaker.is_open,
+                                spacing_seconds=GAP_FILL_SPACING_SECONDS)
+        for symbol, gap_from in result.deferred.items():
+            retrier.add(by_symbol[symbol], gap_load(fetcher, gap_from), wait_seconds=0)
+        retrier.start()
 
         aggregator = CandleAggregator(started_at=utc_now(), close_grace_seconds=3)
         feed = MarketFeed(session, settings.angel_api_key.get_secret_value(),  # type: ignore[union-attr]
@@ -284,13 +358,25 @@ def main() -> int:
             else:
                 options = started
         live = LiveSession(engine, aggregator, feed, {i.token: i.symbol for i in instruments},
-                           reporter, gap_filler=GapFiller(fetcher, by_symbol, reporter),
+                           reporter, gap_filler=GapFiller(fetcher, by_symbol, reporter,
+                                                          background=retrier, background_under=gentle),
                            warmup_retrier=retrier,
-                           side_tracks=[t for t in (options, options_c3) if t is not None])
+                           side_tracks=[t for t in (options, options_c3) if t is not None],
+                           exit_thread=True)  # prices + exits on their own thread
         wait_for_market_open(utc_now, time.sleep, reporter,
                              heartbeat=lambda at: live.write_heartbeat(at, "waiting_for_open"))
         aggregator.started_at = utc_now()
-        watchdog = LoopWatchdog(alerts)  # "main loop stuck > 2 minutes" alert
+        # Stall monitor: no main-loop progress for STALL_ALERT_SECONDS -> thread dump,
+        # alert with the main thread's top frame, NEW ENTRIES BLOCKED (exits keep running).
+        watchdog = LoopWatchdog(
+            alerts, stuck_after=timedelta(seconds=settings.stall_alert_seconds), dump_dir=LOG_DIR,
+            main_thread_id=threading.main_thread().ident,
+            exit_after=timedelta(minutes=settings.stall_exit_minutes) if settings.stall_exit_minutes else None,
+            on_exit=lambda why: exit_after_stall(why, alerts, notifier, guard))
+        engine.executor.risk.loop_status = watchdog
+        for side in (options, options_c3):
+            if side is not None:
+                side.track.risk.loop_status = watchdog
         monitor = AlertMonitor(alerts, live, options, watchdog, options_c3=options_c3)
         live.watchers.append(monitor)
         watchdog.start()
@@ -333,6 +419,27 @@ def main() -> int:
         except Exception as exc:
             logging.getLogger(__name__).warning("Closing MongoDB failed: %s", short_error(exc))
     return 0
+
+
+def exit_after_stall(reason: str, alerts: AlertManager, notifier: object, guard: DbGuard) -> None:
+    """The main loop has been stuck for STALL_EXIT_MINUTES: save what we can and exit
+    with STALL_EXIT_CODE, so start_trading_day.ps1 restarts the trader (open paper
+    positions are reloaded from MongoDB). Called from the watchdog thread."""
+    log = logging.getLogger(__name__)
+    log.error("Exiting because %s", reason)
+    try:
+        alerts.send("Trader EXITING to restart (main loop stalled)", [
+            f"Reason: {reason}", "The daily start script restarts it in about a minute; open "
+            "paper positions are reloaded from MongoDB."])
+        if guard.pending:
+            path = LOG_DIR / f"unsaved_db_writes_{ist_today().isoformat()}.jsonl"
+            log.error("%d queued MongoDB write(s) saved to %s", guard.save_unsent(path), path)
+        notifier.close(timeout=10)  # type: ignore[attr-defined]
+    except Exception as exc:  # noqa: BLE001 - we exit anyway
+        log.error("Problem while exiting after a stall: %s", short_error(exc))
+    finally:
+        logging.shutdown()
+        os._exit(STALL_EXIT_CODE)
 
 
 def start_options_track(profile: OptionsProfile, settings: object, repos: Repositories,
@@ -388,4 +495,4 @@ def finish_alerts(alerts: AlertManager, notifier: object, repos: Repositories | 
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(sys.argv[1:]))

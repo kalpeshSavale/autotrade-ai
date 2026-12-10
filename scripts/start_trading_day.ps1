@@ -6,13 +6,21 @@
 #
 # What it does:
 #   1. Saturday/Sunday (India time): writes "weekend" to the log and stops.
-#   2. Runs scripts\check_setup.py --alert. If any check FAILS, Python sends a
+#   2. If a paper trader is already running (another window), says so and stops:
+#      never two traders at once.
+#   3. Runs scripts\check_setup.py --alert. If any check FAILS, Python sends a
 #      Telegram alert with the failed check names (and, for MongoDB, the
-#      Atlas hint plus this computer's public IP), and this script stops.
-#   3. Runs scripts\run_paper_trader.py. If it stops with an error before
+#      Atlas hint plus this computer's public IP). The checks are then tried
+#      again every 2 minutes (at most 15 times, never after 15:30 IST) instead
+#      of giving up: on 10 Dec 2026 a temporary failure at 12:50 left the
+#      trader stopped until it was started by hand at 13:04.
+#   4. Runs scripts\run_paper_trader.py. If it stops with an error before
 #      15:30 IST, waits 60 s and starts it again: at most 5 restarts per day,
 #      with a Telegram alert on each restart. No restarts after 15:30 IST.
-#   4. Writes what happened to logs\start_trading_day_<date>.log.
+#      Exit code 4 = the trader stopped itself because its main loop was stuck
+#      (it is restarted like any error). Exit code 3 = another trader is
+#      already running (not restarted).
+#   5. Writes what happened to logs\start_trading_day_<date>.log.
 #
 # No passwords, keys or tokens are in this file or in the scheduled task.
 # The Python programs read them from .env themselves; this script never does.
@@ -26,6 +34,10 @@ $LogDir = Join-Path $ProjectRoot 'logs'
 
 $MaxRestartsPerDay = 5
 $RestartWaitSeconds = 60
+$MaxSetupAttempts = 15
+$SetupRetryWaitSeconds = 120
+$AlreadyRunningExitCode = 3
+$StallExitCode = 4
 $MarketCloseIst = New-TimeSpan -Hours 15 -Minutes 30
 
 $env:PYTHONIOENCODING = 'utf-8'   # so Python can print any character to this window
@@ -82,18 +94,43 @@ if (Test-AfterMarketClose) {
     exit 0
 }
 
-# ---------------------------------------------------------------- 1. setup checks
-Write-Log 'Running setup checks (scripts\check_setup.py) ...'
-$checkOutput = & $Python 'scripts\check_setup.py' '--alert' 2>&1 | ForEach-Object { "$_" }
-$checkCode = $LASTEXITCODE
-foreach ($line in $checkOutput) { if ($line.Trim()) { Write-Log "  $line" } }
-if ($checkCode -ne 0) {
-    Write-Log "Setup checks FAILED (exit code $checkCode). The paper trader was NOT started."
-    exit 1
+# ---------------------------------------------------------------- 1. already running?
+$runningOutput = & $Python 'scripts\run_paper_trader.py' '--is-running' 2>&1 | ForEach-Object { "$_" }
+if ($LASTEXITCODE -eq $AlreadyRunningExitCode) {
+    Write-Log ("A paper trader is already running: " + (($runningOutput | Select-Object -Last 1) -join ''))
+    Write-Log 'Nothing started (never two traders at once).'
+    exit 0
+}
+
+# ---------------------------------------------------------------- 2. setup checks (retried)
+$setupAttempt = 0
+while ($true) {
+    $setupAttempt += 1
+    Write-Log "Running setup checks (scripts\check_setup.py), attempt $setupAttempt of $MaxSetupAttempts ..."
+    if ($setupAttempt -eq 1) {
+        # The first failure sends the Telegram alert; retries stay quiet.
+        $checkOutput = & $Python 'scripts\check_setup.py' '--alert' 2>&1 | ForEach-Object { "$_" }
+    } else {
+        $checkOutput = & $Python 'scripts\check_setup.py' 2>&1 | ForEach-Object { "$_" }
+    }
+    $checkCode = $LASTEXITCODE
+    foreach ($line in $checkOutput) { if ($line.Trim()) { Write-Log "  $line" } }
+    if ($checkCode -eq 0) { break }
+    if ($setupAttempt -ge $MaxSetupAttempts) {
+        Write-Log "Setup checks FAILED $setupAttempt times. The paper trader was NOT started."
+        Send-Alert "Setup checks failed $setupAttempt times; the paper trader was NOT started today. Check logs\start_trading_day_$Today.log."
+        exit 1
+    }
+    if (Test-AfterMarketClose) {
+        Write-Log 'Setup checks FAILED and it is after 15:30 IST. The paper trader was NOT started.'
+        exit 1
+    }
+    Write-Log "Setup checks FAILED (exit code $checkCode). Trying again in $SetupRetryWaitSeconds seconds."
+    Start-Sleep -Seconds $SetupRetryWaitSeconds
 }
 Write-Log 'Setup checks passed.'
 
-# ---------------------------------------------------------------- 2. paper trader (with restarts)
+# ---------------------------------------------------------------- 3. paper trader (with restarts)
 while ($true) {
     Write-Log 'Starting the paper trader (scripts\run_paper_trader.py) ...'
     & $Python 'scripts\run_paper_trader.py'
@@ -102,6 +139,13 @@ while ($true) {
     if ($code -eq 0) {
         Write-Log 'The paper trader finished normally (exit code 0).'
         break
+    }
+    if ($code -eq $AlreadyRunningExitCode) {
+        Write-Log 'Another paper trader is already running; this one was not started and is not restarted.'
+        break
+    }
+    if ($code -eq $StallExitCode) {
+        Write-Log 'The paper trader stopped itself because its main loop was stuck (see logs\stall_*.log).'
     }
     Write-Log "The paper trader stopped with an ERROR (exit code $code). Details: logs\paper_trader_*.log"
 

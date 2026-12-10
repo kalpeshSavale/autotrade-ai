@@ -14,6 +14,7 @@ Rules (all numbers come from Settings / .env):
 * Manual kill switch: set system_state "kill_switch" to true in MongoDB.
 * MongoDB unreachable: NO new entries (fail closed). Open positions are still
   managed; kill-switch states already seen are remembered in memory.
+* Main loop stalled (no progress for 60 s): NO new entries until it moves again.
 """
 
 from __future__ import annotations
@@ -38,6 +39,8 @@ MANUAL_KILL_SWITCH_KEY = "kill_switch"
 DAILY_LOSS_KILL_SWITCH_KEY = "daily_loss_kill_switch"
 DATABASE_DOWN_REASON = ("MongoDB is unavailable: new entries are blocked until it is back "
                         "(open positions are still managed)")
+LOOP_STALLED_REASON = ("the main loop is stalled: new entries are blocked until it moves again "
+                       "(stop-loss/target/time-stop exits keep running on the tick thread)")
 
 
 class DatabaseStatus(Protocol):
@@ -86,12 +89,18 @@ class RiskManager:
         self.system_state = system_state
         self.audit_log = audit_log
         self.db_status = db_status
+        # Main-loop health (the stall monitor). None = always OK (tests, backtests).
+        self.loop_status: DatabaseStatus | None = None
         # Last known kill-switch states, used while MongoDB can't be read.
         self._manual_kill_last = False
         self._daily_loss_day: date | None = None
 
     def database_ok(self) -> bool:
         return self.db_status is None or self.db_status.available
+
+    def loop_ok(self) -> bool:
+        """False while the main loop is stalled: no new entries then (fail closed)."""
+        return self.loop_status is None or self.loop_status.available
 
     # ---------- sizing ----------
 
@@ -229,6 +238,8 @@ class RiskManager:
         reason: str | None = self.kill_switch_reason(account, now)
         if reason is None and not self.database_ok():
             reason = DATABASE_DOWN_REASON
+        if reason is None and not self.loop_ok():
+            reason = LOOP_STALLED_REASON
         if reason is None and not self.in_entry_window(now):
             reason = (f"outside entry window {s.entry_start_time:%H:%M}-{s.entry_end_time:%H:%M} IST "
                       f"(now {ensure_utc(now).astimezone(IST):%H:%M} IST)")

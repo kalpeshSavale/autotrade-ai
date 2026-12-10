@@ -56,6 +56,11 @@ class IsolatedTrack:
     def step(self, now: datetime) -> None:
         self._run("step", now, now)
 
+    def exit_step(self, now: datetime) -> None:
+        """Exit checks only (called by the tick thread)."""
+        if hasattr(self.track, "exit_step"):
+            self._run("exit_step", now, now)
+
     def status(self) -> dict[str, Any]:
         info: dict[str, Any] = {"enabled": self.disabled_reason is None, "errors": self.errors_total}
         if self.disabled_reason:

@@ -5,18 +5,25 @@ would today's loss go past the track's daily max loss?
 
     worst case of the new trade = stop distance x quantity      (the stop-loss loss)
                                 + estimated round-trip charges  (buy + sell, sell at the stop)
-                                + estimated exit slippage       (the exit fill at the stop
-                                                                 is assumed to be slippage_pct
-                                                                 worse; the entry fill price
-                                                                 already includes its slippage)
+                                + estimated exit slippage       (the exit at the stop fills
+                                                                 worse than the stop price;
+                                                                 the entry fill price already
+                                                                 includes its own slippage)
 
     blocked if  -(realised P&L today) + worst case  >  daily max loss
+
+Exit slippage, two ways:
+* options_c: OPTIONS_SL_SLIPPAGE_BUFFER_PCT of the stop amount (default 20%:
+  Rs 250 stop -> Rs 50 margin). On 10 Dec 2026 the second stop-loss filled
+  Rs 0.85 below its stop price = Rs 55 extra on a Rs 250 stop (22%).
+* equity: PAPER_SLIPPAGE_PCT of the stop price (unchanged).
 
 "Realised P&L today" is the track's booked net P&L after charges (a profit
 earlier in the day leaves more room, exactly like the daily limit itself).
 
-Example (10 Dec 2026, options_c): realised -238.98, worst case ~380 (stop 250 +
-charges ~73 + slippage ~56) -> 238.98 + 380 = ~619 > 500 -> SKIP.
+Example (10 Dec 2026, options_c, second trade): realised -238.98, entry 164.80,
+stop 160.95, 65 qty -> worst case = 250.25 + charges ~72 + margin 50.05 = ~372
+-> 238.98 + 372 = ~611 > 500 -> SKIP. (That trade really lost Rs 377.39.)
 
 Tracks without a stop-loss or without a daily limit (options_c3) do not run
 this check. Pure functions: no database, no broker.
@@ -65,8 +72,11 @@ class WorstCaseCheck(BaseModel):
 
 def worst_case_check(direction: Direction, entry_price: float, stop_price: float, quantity: int,
                      realised_pnl_today: float, daily_max_loss: float, rates: ChargeRates,
-                     slippage_pct: float) -> WorstCaseCheck:
-    """Work out the numbers. `entry_price` is the real (simulated) fill price."""
+                     slippage_pct: float, stop_buffer_pct: float | None = None) -> WorstCaseCheck:
+    """Work out the numbers. `entry_price` is the real (simulated) fill price.
+
+    Exit slippage = `stop_buffer_pct` % of the stop amount if given (options),
+    otherwise `slippage_pct` % of the stop price x quantity (equity)."""
     if quantity <= 0 or entry_price <= 0 or stop_price <= 0:
         raise ValueError("quantity and prices must be positive")
     stop_loss_rupees = abs(entry_price - stop_price) * quantity
@@ -74,7 +84,10 @@ def worst_case_check(direction: Direction, entry_price: float, stop_price: float
         charges = round_trip_charges(quantity, entry_price, stop_price, rates).total
     else:  # sell now, buy back at the stop
         charges = round_trip_charges(quantity, stop_price, entry_price, rates).total
-    slippage = stop_price * quantity * slippage_pct / 100
+    if stop_buffer_pct is not None:
+        slippage = stop_loss_rupees * stop_buffer_pct / 100
+    else:
+        slippage = stop_price * quantity * slippage_pct / 100
     return WorstCaseCheck(realised_pnl_today=round(realised_pnl_today, 2),
                           stop_loss_rupees=round(stop_loss_rupees, 2), charges=round(charges, 2),
                           slippage=round(slippage, 2), daily_max_loss=daily_max_loss)

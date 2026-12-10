@@ -21,6 +21,7 @@ Phase 1 is paper trading only. Do not add order routes to the allowlists.
 from __future__ import annotations
 
 import functools
+import threading
 from typing import Any, Callable
 
 from SmartApi.smartConnect import SmartConnect
@@ -147,20 +148,61 @@ def install_instance_guard(client: Any) -> None:
 install_class_guard(SmartConnect)
 
 
-class ReadOnlyGateway:
-    """Read-only access to SmartAPI. Anything not listed here is refused."""
+DEFAULT_TIMEOUT_SECONDS = 15.0
 
-    def __init__(self, api_key: str | None = None, client: Any | None = None) -> None:
+
+class BrokerTimeoutError(TimeoutError):
+    """An Angel One call did not answer within the time limit (it is abandoned)."""
+
+
+def call_with_timeout(fn: Callable[..., Any], timeout: float, name: str, *args: Any, **kwargs: Any) -> Any:
+    """Run fn(*args) but give up after `timeout` seconds (BrokerTimeoutError).
+
+    The call runs in a short-lived background thread, so even a call that hangs
+    forever (a dead connection the HTTP timeout does not notice) can never block
+    the caller for longer than `timeout`. The abandoned thread ends on its own."""
+    result: dict[str, Any] = {}
+    done = threading.Event()
+
+    def run() -> None:
+        try:
+            result["value"] = fn(*args, **kwargs)
+        except BaseException as exc:  # handed back to the caller below
+            result["error"] = exc
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=run, name=f"broker-{name}", daemon=True)
+    worker.start()
+    if not done.wait(timeout):
+        raise BrokerTimeoutError(f"Angel One call {name} gave no answer within {timeout:g}s")
+    if "error" in result:
+        raise result["error"]
+    return result.get("value")
+
+
+class ReadOnlyGateway:
+    """Read-only access to SmartAPI. Anything not listed here is refused.
+
+    Every call has a time limit (`timeout_seconds`): the SDK's HTTP timeout is set
+    to it, AND the call is abandoned with BrokerTimeoutError if it takes longer."""
+
+    def __init__(self, api_key: str | None = None, client: Any | None = None,
+                 timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS) -> None:
         """Use `client` if given (tests pass a mock), otherwise build a SmartConnect."""
         if client is None:
-            client = SmartConnect(api_key=api_key)
+            client = SmartConnect(api_key=api_key, timeout=timeout_seconds)
         install_instance_guard(client)
         self._client = client
+        self.timeout_seconds = timeout_seconds
 
     def _call(self, sdk_method: str, *args: Any, **kwargs: Any) -> Any:
         if sdk_method in BLOCKED_SDK_METHODS or sdk_method not in ALLOWED_SDK_METHODS:
             raise LiveTradingDisabledError(f"SmartAPI method {sdk_method!r} is blocked.")
-        return getattr(self._client, sdk_method)(*args, **kwargs)
+        method = getattr(self._client, sdk_method)
+        if sdk_method == "getfeedToken":  # no network call
+            return method(*args, **kwargs)
+        return call_with_timeout(method, self.timeout_seconds, sdk_method, *args, **kwargs)
 
     # ---- allowed read-only actions ----
     def login(self, client_code: str, pin: str, totp: str) -> Any:

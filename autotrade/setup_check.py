@@ -16,14 +16,15 @@ from pydantic import BaseModel, ValidationError
 from pymongo import MongoClient
 
 from autotrade.broker.instruments import Instrument, load_nse_equity_map
+from autotrade.broker.rate_limit_breaker import RateLimitBreaker
 from autotrade.broker.readonly_gateway import ReadOnlyGateway
 from autotrade.config import Settings
-from autotrade.data.candles import CandleFetcher
+from autotrade.data.candles import CandleFetcher, is_rate_limit_error
 from autotrade.db import mongo
 from autotrade.log_redaction import redact_text
 from autotrade.timeutils import IST, utc_now
 
-Status = Literal["PASS", "FAIL", "SKIP"]
+Status = Literal["PASS", "WARN", "FAIL", "SKIP"]
 
 REQUIRED_KEYS = {
     "ANGEL_API_KEY": "angel_api_key",
@@ -33,12 +34,19 @@ REQUIRED_KEYS = {
     "MONGODB_URI": "mongodb_uri",
 }
 TEST_SYMBOL = "RELIANCE"
+# Shared with the trader: a rate-limit pause seen here is respected by the trader and back.
+RATE_LIMIT_STATE_FILE = Path("logs") / "history_rate_limit.json"
+
+
+def default_fetcher(gateway: ReadOnlyGateway) -> CandleFetcher:
+    return CandleFetcher(gateway, breaker=RateLimitBreaker(state_file=RATE_LIMIT_STATE_FILE))
 
 
 class CheckResult(BaseModel):
     name: str
     status: Status
     detail: str = ""
+    rate_limited: bool = False  # the candle check failed only because of Angel One's rate limit
 
 
 def _secret_values(settings: Settings | None) -> list[str]:
@@ -137,7 +145,7 @@ def check_login(
 def check_candles(
     gateway: ReadOnlyGateway,
     instrument_loader: Callable[[], dict[str, Instrument]] = load_nse_equity_map,
-    fetcher_factory: Callable[[ReadOnlyGateway], CandleFetcher] = CandleFetcher,
+    fetcher_factory: Callable[[ReadOnlyGateway], CandleFetcher] = default_fetcher,
     now_factory: Callable[[], Any] = utc_now,
     settings: Settings | None = None,
 ) -> CheckResult:
@@ -150,7 +158,8 @@ def check_candles(
         end = now_factory()
         frame = fetcher_factory(gateway).fetch(instrument, end - timedelta(days=7), end, "FIVE_MINUTE")
     except Exception as exc:
-        return CheckResult(name=name, status="FAIL", detail=_error(exc, settings))
+        return CheckResult(name=name, status="FAIL", detail=_error(exc, settings),
+                           rate_limited=is_rate_limit_error(exc))
     if frame.empty:
         return CheckResult(name=name, status="FAIL", detail="no candles returned for the last 7 days")
     ist_dates = frame["timestamp"].dt.tz_convert(IST).dt.date
@@ -163,7 +172,7 @@ def run_checks(
     env_path: Path = Path(".env"),
     settings_factory: Callable[[], Settings] = Settings,
     mongo_client_factory: Callable[..., Any] = MongoClient,
-    gateway_factory: Callable[[str], ReadOnlyGateway] = lambda key: ReadOnlyGateway(api_key=key),
+    gateway_factory: Callable[[str], ReadOnlyGateway] | None = None,
     **candle_kwargs: Any,
 ) -> list[CheckResult]:
     results = [check_env_file(env_path)]
@@ -187,13 +196,26 @@ def run_checks(
         results.append(CheckResult(name=f"{TEST_SYMBOL} 5-min candles", status="SKIP", detail="no login"))
         return results
 
+    if gateway_factory is None:
+        timeout = settings.broker_timeout_seconds
+        gateway_factory = lambda key: ReadOnlyGateway(api_key=key, timeout_seconds=timeout)  # noqa: E731
     login_result, gateway = check_login(settings, gateway_factory)
     results.append(login_result)
     if gateway is None:
         results.append(CheckResult(name=f"{TEST_SYMBOL} 5-min candles", status="SKIP", detail="login failed"))
         return results
     try:
-        results.append(check_candles(gateway, settings=settings, **candle_kwargs))
+        candles = check_candles(gateway, settings=settings, **candle_kwargs)
+        mongo_ok = any(r.name == "MongoDB ping + indexes" and r.status == "PASS" for r in results)
+        if candles.status == "FAIL" and candles.rate_limited and mongo_ok:
+            # Login and MongoDB work; Angel One only said "too many requests" (usually
+            # because of an earlier run). The trader handles that itself (pause, then slow
+            # resume), so this must not stop the trader from starting.
+            candles = candles.model_copy(update={
+                "status": "WARN",
+                "detail": "Angel One rate limit (history requests paused for a few minutes); "
+                          "login and MongoDB are OK, the trader can start"})
+        results.append(candles)
     finally:
         try:
             gateway.logout(settings.angel_client_code)

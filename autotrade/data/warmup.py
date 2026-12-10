@@ -133,6 +133,9 @@ class WarmupLoad(BaseModel):
     downloaded: Any  # pd.DataFrame: candles downloaded now (to save to MongoDB)
     requested: bool  # True if Angel One was asked at all
     holidays: set[date] = set()
+    # Gentle catch-up: today's small gap was NOT downloaded now; fill it from this
+    # time in the background (one symbol at a time). None = nothing deferred.
+    deferred_from: datetime | None = None
 
 
 def load_warmup(
@@ -143,12 +146,22 @@ def load_warmup(
     trading_days: int = 3,
     holidays: set[date] | frozenset[date] = frozenset(),
     interval_minutes: int = 5,
+    defer_under: timedelta | None = None,
 ) -> WarmupLoad:
-    """Combine candles from MongoDB (`stored`) with ONLY the missing ones from Angel One."""
+    """Combine candles from MongoDB (`stored`) with ONLY the missing ones from Angel One.
+
+    `defer_under`: if the only missing part is TODAY's last few candles and that gap
+    is shorter than this (e.g. 30 minutes after a restart), nothing is downloaded now:
+    the gap is returned as `deferred_from` for a gentle background fill."""
     now = ensure_utc(now)
     stored = stored[CANDLE_COLUMNS] if not stored.empty else empty_candle_frame()
     start = missing_from(stored, now, trading_days, holidays, interval_minutes)
     downloaded, found_holidays = empty_candle_frame(), set()
+    if (start is not None and defer_under is not None and ist_today(start) == ist_today(now)
+            and now - ensure_utc(start) < defer_under):
+        frame = select_warmup(stored.reset_index(drop=True), now, trading_days, interval_minutes)
+        return WarmupLoad(frame=frame, from_db=len(stored), downloaded=downloaded, requested=False,
+                          deferred_from=ensure_utc(start))
     if start is not None:
         downloaded = fetcher.fetch(instrument, start, now, "FIVE_MINUTE")
         # Never keep (or save) the candle that is still forming: it would look

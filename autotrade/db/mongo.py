@@ -37,7 +37,7 @@ CLIENT_OPTIONS: dict[str, Any] = {
     "waitQueueTimeoutMS": 10_000,
     "serverSelectionTimeoutMS": 5_000,
     "connectTimeoutMS": 5_000,
-    "socketTimeoutMS": 30_000,
+    "socketTimeoutMS": 10_000,
     "retryWrites": True,
     "retryReads": True,
     "tz_aware": True,
@@ -98,7 +98,14 @@ def create_client(
     """Create the MongoClient. Tests pass mongomock.MongoClient as client_factory."""
     if settings.mongodb_uri is None:
         raise ValueError("MONGODB_URI is not set in .env")
-    options = {**CLIENT_OPTIONS, **overrides}
+    # Explicit time limits from .env (MONGODB_*_TIMEOUT_MS): a network problem fails in
+    # seconds instead of hanging the trader.
+    timeouts = {
+        "serverSelectionTimeoutMS": getattr(settings, "mongodb_server_selection_timeout_ms", 5_000),
+        "connectTimeoutMS": getattr(settings, "mongodb_connect_timeout_ms", 5_000),
+        "socketTimeoutMS": getattr(settings, "mongodb_socket_timeout_ms", 10_000),
+    }
+    options = {**CLIENT_OPTIONS, **timeouts, **overrides}
     return client_factory(settings.mongodb_uri.get_secret_value(), **options)
 
 

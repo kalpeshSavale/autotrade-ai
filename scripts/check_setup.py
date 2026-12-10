@@ -9,7 +9,9 @@ SmartAPI login (read-only), and 5-minute RELIANCE candles for the latest day.
 With --alert, a failed check sends a Telegram message listing the failed
 check names (no secrets); if MongoDB failed it also says to add this
 computer's current public IP in Atlas -> Network Access, and shows that IP.
-Exit code is 0 if nothing FAILed, otherwise 1.
+A rate-limit answer from Angel One on the RELIANCE candle check is a WARN (not a
+FAIL) when login and MongoDB pass: the trader pauses history requests by itself.
+Exit code is 0 if nothing FAILed (warnings are OK), otherwise 1.
 """
 
 import argparse
@@ -53,8 +55,14 @@ def main(argv: list[str] | None = None) -> int:
     print()
     print(format_table(results))
     failed = [r for r in results if r.status == "FAIL"]
+    warned = [r for r in results if r.status == "WARN"]
     print()
-    print("ALL CHECKS PASSED" if not failed else f"{len(failed)} CHECK(S) FAILED")
+    if failed:
+        print(f"{len(failed)} CHECK(S) FAILED")
+    elif warned:
+        print(f"ALL CHECKS PASSED ({len(warned)} warning(s): {', '.join(r.name for r in warned)})")
+    else:
+        print("ALL CHECKS PASSED")
     if failed and args.alert:
         print(send_failure_alert(results))
     return 1 if failed else 0

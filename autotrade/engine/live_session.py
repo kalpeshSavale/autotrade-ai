@@ -12,14 +12,25 @@ Roughly twice a second it:
   6. hands symbols whose warm-up finished late (background retries) to the engine.
 It stops at 15:30 IST.
 
+TICK THREAD (exit_thread=True, used by the real trader; 10 Dec 2026 fix): step 1
+runs in its own thread (TickWorker) instead of the main loop. It takes every
+price as it arrives and runs the exit checks (stop-loss, target, time stop,
+15:15 square-off, options daily loss) under a lock shared with the main loop.
+The main loop only holds that lock for quick in-memory work and database calls
+with short time limits, NEVER while it downloads history. So a slow or stuck
+main loop (e.g. a history download that hangs) can no longer delay an exit.
+While the main loop is stalled, new entries are blocked (see LoopWatchdog).
+
 Time always comes from a `clock` function, so tests can run a whole trading
-day in a second with a fake clock and a fake feed.
+day in a second with a fake clock and a fake feed (single-threaded by default).
 """
 
 from __future__ import annotations
 
 import logging
 import os
+import threading
+import time
 from datetime import datetime, timedelta
 from typing import Any, Callable, Protocol
 
@@ -65,6 +76,8 @@ class LiveSession:
         warmup_retrier: WarmupRetrier | None = None,
         side_tracks: list[Any] | None = None,
         watchers: list[Callable[[datetime], Any]] | None = None,
+        exit_thread: bool = False,
+        sleep: Callable[[float], None] = time.sleep,
     ) -> None:
         self.engine = engine
         self.aggregator = aggregator
@@ -92,12 +105,21 @@ class LiveSession:
         self.reconnects = 0
         self.status = "starting"
         self._warned_no_ticks = False
+        # Shared by the main loop and the tick thread: whoever changes the engine,
+        # the tracks, the reporter or the database guard holds it.
+        self.lock = threading.RLock()
+        self.exit_thread = exit_thread
+        self._sleep = sleep
+        self.worker: TickWorker | None = None
 
     # ------------------------------------------------------------ main loop
 
     def run(self, clock: Callable[[], datetime], should_stop: Callable[[], bool] = lambda: False) -> str:
         """Run until 15:30 IST (or should_stop()). Returns why it stopped."""
         self.start_feed(clock())
+        if self.exit_thread:
+            self.worker = TickWorker(self, clock)
+            self.worker.start()
         try:
             while True:
                 now = clock()
@@ -105,12 +127,36 @@ class LiveSession:
                     return "market closed (15:30 IST)"
                 if should_stop():
                     return "stop requested"
-                messages = self.feed.drain(timeout=0.5)
-                now = clock()
-                self.handle_messages(messages, now)
+                if self.worker is None:
+                    messages = self.feed.drain(timeout=0.5)
+                    now = clock()
+                    with self.lock:
+                        self.handle_messages(messages, now)
+                else:
+                    self.worker.raise_if_failed()  # a crash in the tick thread stops the trader
+                    self._sleep(0.5)
+                    now = clock()
                 self.step(now)
         finally:
+            if self.worker is not None:
+                self.worker.stop()
             self.status = "stopped"
+
+    def process_ticks(self, messages: list[dict[str, Any]], now: datetime) -> None:
+        """Tick thread: new prices, then every exit check (under the lock)."""
+        with self.lock:
+            self.handle_messages(messages, now)
+            self.exit_checks(now)
+
+    def exit_checks(self, now: datetime) -> None:
+        """Clock-based exits that need no new candle: 15:15 square-off fallback (equity),
+        time stop / square-off / daily loss / pending exits (options tracks)."""
+        now = ensure_utc(now)
+        self.engine.on_clock(now)
+        for track in self.side_tracks:
+            exit_step = getattr(track, "exit_step", None)
+            if exit_step is not None:
+                exit_step(now)
 
     def start_feed(self, now: datetime) -> None:
         self.feed.start()
@@ -133,32 +179,37 @@ class LiveSession:
             track.on_messages(messages, now)
 
     def step(self, now: datetime) -> None:
+        """Main-loop work. The lock is held for everything EXCEPT history downloads
+        (GapFiller.fill takes and releases it itself)."""
         now = ensure_utc(now)
-        if self.db_guard is not None:
-            self.db_guard.maybe_reconnect()
-        if self.warmup_retrier is not None:
-            self.warmup_retrier.apply_ready(self.engine, self.reporter)
-        closed = self.aggregator.close_due(now)
+        with self.lock:
+            if self.db_guard is not None:
+                self.db_guard.maybe_reconnect()
+            if self.warmup_retrier is not None:
+                self.warmup_retrier.apply_ready(self.engine, self.reporter)
+            closed = self.aggregator.close_due(now)
         if closed:
             if self.gap_filler is not None:
-                candles, partial = self.gap_filler.fill(self.engine, closed)
+                candles, partial = self.gap_filler.fill(self.engine, closed, lock=self.lock)
             else:
                 candles = [c.candle for c in closed]
                 partial = {c.candle.symbol for c in closed if c.partial}
-            self.engine.on_candle_batch(candles, skip_signals=partial)
-        self.engine.on_clock(now)
-        for track in self.side_tracks:
-            track.step(now)
-        self._watch_feed(now)
-        if self._next_heartbeat is None or now >= self._next_heartbeat:
-            self.engine.check_kill_switch(now)
-            self.write_heartbeat(now)
-            self._next_heartbeat = now + self.heartbeat_every
-        for watcher in self.watchers:
-            try:
-                watcher(now)
-            except Exception as exc:  # alerts must never stop trading
-                logger.warning("Watcher failed: %s", short_error(exc))
+            with self.lock:
+                self.engine.on_candle_batch(candles, skip_signals=partial)
+        with self.lock:
+            self.engine.on_clock(now)
+            for track in self.side_tracks:
+                track.step(now)
+            self._watch_feed(now)
+            if self._next_heartbeat is None or now >= self._next_heartbeat:
+                self.engine.check_kill_switch(now)
+                self.write_heartbeat(now)
+                self._next_heartbeat = now + self.heartbeat_every
+            for watcher in self.watchers:
+                try:
+                    watcher(now)
+                except Exception as exc:  # alerts must never stop trading
+                    logger.warning("Watcher failed: %s", short_error(exc))
 
     # ------------------------------------------------------------ heartbeat
 
@@ -228,6 +279,53 @@ class LiveSession:
         self._connected_at = now
         self._next_feed_check = now + self._wait
         self._wait = min(self._wait * 2, self.wait_max)
+
+
+class TickWorker:
+    """The tick thread: drains the price feed and runs every exit check, so exits
+    never wait for the main loop. Errors are logged; an unexpected one is handed
+    to the main loop (raise_if_failed), which stops the trader like before."""
+
+    def __init__(self, live: LiveSession, clock: Callable[[], datetime], drain_timeout: float = 0.25) -> None:
+        self.live = live
+        self.clock = clock
+        self.drain_timeout = drain_timeout
+        self.cycles = 0
+        self.error: BaseException | None = None
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._loop, name="tick-exits", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+    @property
+    def alive(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def raise_if_failed(self) -> None:
+        if self.error is not None:
+            error, self.error = self.error, None
+            raise error
+
+    def run_once(self) -> None:
+        messages = self.live.feed.drain(timeout=self.drain_timeout)
+        self.live.process_ticks(messages, self.clock())
+        self.cycles += 1
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                self.run_once()
+            except BaseException as exc:  # noqa: BLE001 - reported to the main loop
+                logger.error("Tick thread error", exc_info=True)
+                self.error = exc
+                return
 
 
 def wait_for_market_open(

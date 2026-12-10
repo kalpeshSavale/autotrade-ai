@@ -316,11 +316,12 @@ def test_main_loop_stuck_watchdog() -> None:
     dog = LoopWatchdog(alerts, clock=clock)
     dog.check()  # no beat yet: nothing to say
     dog.beat(ist(10, 0))
-    clock.now = ist(10, 2)
+    clock.now = ist(10, 1)
     dog.check()
-    assert sink.messages == []  # exactly 2 minutes is fine
-    clock.now = ist(10, 2, 1)
+    assert sink.messages == [] and dog.available  # exactly 60 seconds is fine
+    clock.now = ist(10, 1, 1)
     dog.check()
+    assert not dog.available  # stalled: new entries blocked
     clock.now = ist(10, 5)
     dog.check()
     assert len(sink.messages) == 1 and "Main loop STUCK" in sink.messages[0]
