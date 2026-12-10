@@ -1,12 +1,15 @@
-"""Side-by-side comparison: options_c (with stop-loss) vs options_c3 (EXPERIMENT, no stop-loss).
+"""Side-by-side comparison of the options paper tracks, all on the same NIFTY futures signals:
 
-Both tracks trade the same NIFTY futures signals, so the difference in their
-results is mostly the effect of the stop-loss, target and daily limit.
-For each track: trades, win rate, average win / loss, largest single loss,
-worst day, expectancy, total charges, net P&L, exit reasons, average time in
-trade and MAE (the worst move against the trade while it was open).
-Every number shows its sample size; below MIN_TRADES trades per track a
-warning says the comparison is not meaningful yet.
+  options_c   fixed premium stop-loss (Rs per lot) and a fixed target
+  options_c2  automatic stop from the futures ATR + a trailing target
+  options_c3  EXPERIMENT: no stop-loss, no target, no daily limit
+
+The difference in their results is mostly the effect of the exit rules. For each
+track: trades, win rate, average win / loss, largest win, largest loss, worst day,
+expectancy, total charges, net P&L, exit reasons, average time in trade and MFE /
+MAE (the best / worst move while the trade was open). Every number shows its
+sample size; below MIN_TRADES trades per track a warning says the comparison is
+not meaningful yet.
 Days listed in stats_exclusions are left out per track by default (the report
 says which).
 
@@ -21,14 +24,16 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
-from autotrade.db.models import OPTIONS_C3_TRACK, OPTIONS_TRACK, PaperTrade
+from autotrade.db.models import OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, PaperTrade
 from autotrade.journal.exclusions import Exclusions
 from autotrade.journal.options_report import EXIT_LABELS, MIN_TRADES, load_counted_trades
 from autotrade.journal.report import Group, _pct, _rs
 from autotrade.timeutils import IST
 
-COMPARED = (OPTIONS_TRACK, OPTIONS_C3_TRACK)
-SHORT_NAMES = {OPTIONS_TRACK: "options_c (SL)", OPTIONS_C3_TRACK: "options_c3 (no SL)"}
+COMPARED = (OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK)
+SHORT_NAMES = {OPTIONS_TRACK: "options_c (SL)", OPTIONS_C2_TRACK: "options_c2 (ATR+trail)",
+               OPTIONS_C3_TRACK: "options_c3 (no SL)"}
+COLUMN = 22
 
 
 @dataclass
@@ -57,6 +62,11 @@ class TrackStats:
         return dict(days)
 
     @property
+    def largest_win(self) -> float | None:
+        wins = [t.net_pnl for t in self.trades if t.net_pnl > 0]
+        return max(wins) if wins else None
+
+    @property
     def worst_day(self) -> tuple[date, float] | None:
         days = self.day_results
         if not days:
@@ -73,6 +83,13 @@ class TrackStats:
         if not self.trades:
             return None
         return sum((t.exit_time - t.entry_time).total_seconds() for t in self.trades) / 60 / len(self.trades)
+
+    def mfe(self) -> tuple[float | None, float | None, int]:
+        """(average MFE, best MFE, how many trades had it) in rupees."""
+        values = [t.mfe_rupees for t in self.trades if t.mfe_rupees is not None]
+        if not values:
+            return None, None, 0
+        return sum(values) / len(values), max(values), len(values)
 
     def mae(self) -> tuple[float | None, float | None, int]:
         """(average MAE, worst MAE, how many trades had it) in rupees."""
@@ -115,55 +132,56 @@ def _cell(value: Any) -> str:
 def format_comparison(c: Comparison) -> str:
     days = c.first_day.strftime("%d %b %Y") if c.first_day == c.last_day else \
         f"{c.first_day:%d %b %Y} to {c.last_day:%d %b %Y}"
-    a, b = (c.stats[t] for t in COMPARED)
-    out = ["=" * 78, f"OPTIONS COMPARISON — options_c vs options_c3 — {days} (IST, paper trading)",
+    out = ["=" * 100, f"OPTIONS COMPARISON — {' vs '.join(COMPARED)} — {days} (IST, paper trading)",
+           "options_c2 = automatic stop (futures ATR or signal candle) + premium hard cap + trailing target.",
            "options_c3 = EXPERIMENT: no stop-loss, no target, no daily limit, paper only.",
-           "Never use these results for live trading rules without a separate review.", "=" * 78]
+           "Never use these results for live trading rules without a separate review.", "=" * 100]
     out += exclusion_notes(c)
-    for s in (a, b):
-        n = len(s.trades)
+    for track in COMPARED:
+        n = len(c.stats[track].trades)
         if n < MIN_TRADES:
-            out.append(f"WARNING: {SHORT_NAMES[s.track]} has only {n} closed trade(s) — fewer than "
+            out.append(f"WARNING: {SHORT_NAMES[track]} has only {n} closed trade(s) — fewer than "
                        f"{MIN_TRADES}. Not statistically meaningful yet.")
 
-    rows = comparison_rows(c)
-    width = 30
-    header = f"  {'':<{width}} {SHORT_NAMES[a.track]:>20} {SHORT_NAMES[b.track]:>20}"
+    width = 32
+    header = f"  {'':<{width}}" + "".join(f" {SHORT_NAMES[t]:>{COLUMN}}" for t in COMPARED)
     out += [header, "  " + "-" * (len(header) - 2)]
-    out += [f"  {label:<{width}} {x:>20} {y:>20}" for label, x, y in rows]
+    out += [f"  {label:<{width}}" + "".join(f" {x:>{COLUMN}}" for x in cells) for label, *cells in comparison_rows(c)]
     out.append("  EXIT REASONS (count, % of the track's trades)")
     reasons = exit_reason_rows(c)
-    out += [f"    {label:<{width - 2}} {x:>20} {y:>20}" for label, x, y in reasons]
+    out += [f"    {label:<{width - 2}}" + "".join(f" {x:>{COLUMN}}" for x in cells) for label, *cells in reasons]
     if not reasons:
         out.append("    no closed trades in this period")
     return "\n".join(out)
 
 
-def comparison_rows(c: Comparison) -> list[tuple[str, str, str]]:
-    """(measure, options_c, options_c3) rows: used by the text report and the control panel."""
-    a, b = (c.stats[t] for t in COMPARED)
-    rows: list[tuple[str, str, str]] = []
+def comparison_rows(c: Comparison) -> list[tuple[str, ...]]:
+    """(measure, one cell per track in COMPARED) rows: used by the text report and the control panel."""
+    stats = [c.stats[t] for t in COMPARED]
+    rows: list[tuple[str, ...]] = []
 
     def row(label: str, fn: Any) -> None:
-        rows.append((label, _cell(fn(a)), _cell(fn(b))))
+        rows.append((label, *(_cell(fn(s)) for s in stats)))
+
+    def with_n(value: float | None, n: int) -> str | None:
+        return f"{_rs(value)} (n={n})" if value is not None else None
 
     def worst_day(s: TrackStats) -> str | None:
         w = s.worst_day
         return f"{_rs(w[1])} ({w[0]:%d %b})" if w else None
 
-    def mae_avg(s: TrackStats) -> str | None:
-        avg, _, n = s.mae()
-        return f"{_rs(avg, signed=False)} (n={n})" if n else None
-
-    def mae_worst(s: TrackStats) -> str | None:
-        _, worst, n = s.mae()
-        return _rs(worst, signed=False) if n else None
+    def excursion(s: TrackStats, kind: str, which: int) -> str | None:
+        values = s.mfe() if kind == "mfe" else s.mae()
+        if not values[2]:
+            return None
+        return f"{_rs(values[0], signed=False)} (n={values[2]})" if which == 0 else _rs(values[1], signed=False)
 
     row("Trades (sample size)", lambda s: s.group.trades)
     row("Won / lost", lambda s: f"{s.group.wins} / {s.group.losses}")
     row("Win rate", lambda s: _pct(s.group.win_rate))
-    row("Average win", lambda s: _rs(s.group.avg_win))
-    row("Average loss", lambda s: _rs(s.group.avg_loss))
+    row("Average win", lambda s: with_n(s.group.avg_win, s.group.wins))
+    row("Average loss", lambda s: with_n(s.group.avg_loss, s.group.losses))
+    row("Largest single win", lambda s: _rs(s.largest_win) if s.largest_win is not None else None)
     row("Largest single loss", lambda s: _rs(s.largest_loss) if s.largest_loss is not None else None)
     row("Worst day", worst_day)
     row("Days traded", lambda s: len(s.day_results))
@@ -171,22 +189,22 @@ def comparison_rows(c: Comparison) -> list[tuple[str, str, str]]:
     row("Total charges", lambda s: _rs(s.group.charges, signed=False))
     row("NET P&L (after charges)", lambda s: _rs(s.group.net))
     row("Avg time in trade", lambda s: f"{s.avg_minutes:.0f} min" if s.avg_minutes is not None else None)
-    row("Avg MAE (worst move against)", mae_avg)
-    row("Worst MAE", mae_worst)
-
+    row("Avg MFE (best move in favour)", lambda s: excursion(s, "mfe", 0))
+    row("Avg MAE (worst move against)", lambda s: excursion(s, "mae", 0))
+    row("Worst MAE", lambda s: excursion(s, "mae", 1))
     return rows
 
 
-def exit_reason_rows(c: Comparison) -> list[tuple[str, str, str]]:
-    """(exit reason, options_c "count (%)", options_c3 "count (%)"), most frequent first."""
-    a, b = (c.stats[t] for t in COMPARED)
-    reasons = sorted(set(a.exit_reasons) | set(b.exit_reasons),
-                     key=lambda r: -(a.exit_reasons[r] + b.exit_reasons[r]))
+def exit_reason_rows(c: Comparison) -> list[tuple[str, ...]]:
+    """(exit reason, one "count (%)" cell per track in COMPARED), most frequent first."""
+    stats = [c.stats[t] for t in COMPARED]
+    reasons = sorted({r for s in stats for r in s.exit_reasons},
+                     key=lambda r: (-sum(s.exit_reasons[r] for s in stats), r))
     result = []
     for reason in reasons:
         cells = []
-        for stats in (a, b):
-            n, total = stats.exit_reasons[reason], len(stats.trades)
+        for s in stats:
+            n, total = s.exit_reasons[reason], len(s.trades)
             cells.append(f"{n} ({n / total * 100:.0f}%)" if total else "0")
-        result.append((EXIT_LABELS.get(reason, reason), cells[0], cells[1]))
+        result.append((EXIT_LABELS.get(reason, reason), *cells))
     return result

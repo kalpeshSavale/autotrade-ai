@@ -84,6 +84,8 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict[str, Any]]] = [
      {"name": "options_version_date"}),
     (RUNS, [("strategy_version_ids.options_c3", ASCENDING), ("trade_date", DESCENDING)],
      {"name": "options_c3_version_date"}),
+    (RUNS, [("strategy_version_ids.options_c2", ASCENDING), ("trade_date", DESCENDING)],
+     {"name": "options_c2_version_date"}),
     (BATCH_STATS, [("track", ASCENDING), ("candle_end", ASCENDING)], {"unique": True, "name": "uniq_track_batch"}),
     (BATCH_STATS, [("trade_date", ASCENDING), ("track", ASCENDING)], {"name": "date_track"}),
     (BATCH_STATS, [("candle_end", DESCENDING), ("track", ASCENDING)], {"name": "time_track"}),

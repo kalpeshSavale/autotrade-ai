@@ -18,6 +18,8 @@ the slippage between them.
 
 use_stops=False (options_c3 only): positions get NO premium stop-loss and NO
 target (stop_loss / target are None). The order lock is exactly the same.
+options_c2 also uses use_stops=False: it manages its own automatic stop and trailing
+stop, kept in OptionPosition.plan (saved with the position and the trade).
 """
 
 from __future__ import annotations
@@ -82,6 +84,7 @@ class OptionPosition(BaseModel):
     low_seen: float | None = None
     excursion_partial: bool = False  # True if reloaded after a restart
     entry_snapshot: dict[str, Any] = Field(default_factory=dict)  # journal: market at the entry fill
+    plan: dict[str, Any] = Field(default_factory=dict)  # options_c2: its stop state (empty for c/c3)
 
     def unrealised_pnl(self) -> float:
         """Rupees, after the entry charges already paid."""
@@ -120,7 +123,8 @@ class OptionsPaperExecutor:
 
     def buy_to_open(self, contract: OptionContract, planned_price: float, fill_price: float,
                     at: datetime, signal: Signal | None, fill_source: str,
-                    entry_snapshot: dict[str, Any] | None = None) -> OptionPosition:
+                    entry_snapshot: dict[str, Any] | None = None,
+                    plan: dict[str, Any] | None = None) -> OptionPosition:
         """BUY exactly 1 lot of `contract` to open a long option position."""
         self._check_mode()
         if self.position is not None:
@@ -143,7 +147,7 @@ class OptionsPaperExecutor:
             signal_id=signal.signal_id if signal else None, entry_order_id=order.paper_order_id,
             entry_charges=charges, last_price=planned_price,
             strategy_version_id=signal.strategy_version_id if signal else None,
-            entry_snapshot=dict(entry_snapshot or {}))
+            entry_snapshot=dict(entry_snapshot or {}), plan=dict(plan or {}))
         self.position.see(planned_price)
         self.trades_today += 1
         self._save_position(status="OPEN")
@@ -179,7 +183,8 @@ class OptionsPaperExecutor:
             track=self.track, details={
                 **self._contract_details(pos.contract), "stops": self.use_stops, "entry": pos.entry_snapshot,
                 "exit": dict(exit_snapshot or {}),
-                **trade_moves(pos.entry_snapshot, exit_snapshot or {})},
+                **trade_moves(pos.entry_snapshot, exit_snapshot or {}),
+                **({"plan": pos.plan} if pos.plan else {})},
             run_id=self.run_id, strategy_version_id=pos.strategy_version_id,
             time_in_trade_sec=seconds_between(pos.entry_time, at),
             excursion_partial=pos.excursion_partial,
@@ -204,6 +209,11 @@ class OptionsPaperExecutor:
         return stop_loss, target
 
     # ------------------------------------------------------------ state
+
+    def save_open_position(self) -> None:
+        """Save the held position again (options_c2: after its stop moved, for restart safety)."""
+        if self.position is not None:
+            self._save_position(status="OPEN")
 
     def mark_price(self, price: float) -> None:
         if self.position is not None and price > 0:
@@ -288,5 +298,6 @@ class OptionsPaperExecutor:
                      "planned_entry_price": pos.planned_entry_price,
                      "strategy_version_id": pos.strategy_version_id,
                      "entry_snapshot": pos.entry_snapshot,
-                     "entry_charges": pos.entry_charges.model_dump()},
+                     "entry_charges": pos.entry_charges.model_dump(),
+                     **({"plan": pos.plan} if pos.plan else {})},
         ))

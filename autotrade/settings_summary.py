@@ -72,6 +72,7 @@ def format_settings_summary(settings: Settings, unknown_keys: list[str] | None =
     ]
     lines.append(format_alerts_line(s))
     lines += format_options_summary(s)
+    lines += format_options_c2_summary(s)
     lines += format_options_c3_summary(s)
     for key in unknown_keys or []:
         lines.append(f"  WARNING: .env has '{key}', which the bot does not use (check the spelling)")
@@ -99,7 +100,7 @@ CHARGES_PAGE_HINT = ("Check Angel One's official charges page (angelone.in -> Pr
 
 def options_charges_warning(settings: Settings) -> str | None:
     """Startup warning while the options charges have not been checked by a person."""
-    any_options = settings.options_track_enabled or settings.options_c3_enabled
+    any_options = settings.options_track_enabled or settings.options_c2_enabled or settings.options_c3_enabled
     if not any_options or settings.options_charges_verified:
         return None
     return ("WARNING: OPTIONS CHARGES ARE UNVERIFIED — options P&L may be off. " + CHARGES_PAGE_HINT)
@@ -134,6 +135,34 @@ def format_options_summary(settings: Settings) -> list[str]:
     return lines
 
 
+def format_options_c2_summary(settings: Settings) -> list[str]:
+    """The options_c2 block (automatic ATR stop + trailing target)."""
+    s = settings
+    if not s.options_c2_enabled:
+        return ["  Options C2         : OFF (OPTIONS_C2_ENABLED=true runs the ATR-stop + trailing paper track)"]
+    lines = [
+        "  --- OPTIONS C2: automatic ATR stop + trailing target, paper only ---",
+        f"  C2 capital         : {_rupees(s.options_c2_capital)} (separate from equity, C and C3)",
+        "  C2 signals         : the same NIFTY futures signals as Track C -> ATM CALL / PUT, 1 lot, BUY-ONLY",
+        f"  C2 stop            : futures ATR(14, 5-min) x {s.options_c2_atr_mult:g}, kept within "
+        f"{s.options_c2_min_stop_pts:g}-{s.options_c2_max_stop_pts:g} pts, or a close beyond the signal candle",
+        f"  C2 hard cap        : premium loss {_rupees(s.options_c2_max_loss_rupees)} per lot",
+        f"  C2 trailing        : breakeven + charges at {s.options_c2_breakeven_at_r:g}R, then keep "
+        f"{s.options_c2_trail_lock_pct:g}% of the peak gain; no fixed target",
+        f"  C2 time stop       : after {s.options_c2_time_stop_min} minutes, only if the gain is below "
+        f"{s.options_c2_time_stop_min_r:g}R",
+        f"  C2 daily limits    : max loss {_rupees(s.options_c2_daily_max_loss)} (after charges, with the "
+        f"pre-entry check), max {s.options_c2_max_trades_per_day} trades",
+        f"  C2 entry window    : {s.options_entry_start_time:%H:%M}-{s.options_entry_end_time:%H:%M} IST; "
+        f"forced exit {s.options_square_off_time:%H:%M}; same fills and charges as Track C",
+    ]
+    if not s.options_track_enabled:
+        warning = options_charges_warning(s)
+        if warning:
+            lines.append(f"  {warning}")
+    return lines
+
+
 def format_options_c3_summary(settings: Settings) -> list[str]:
     """The options_c3 EXPERIMENT block (no stop-loss, no daily limit)."""
     s = settings
@@ -152,7 +181,7 @@ def format_options_c3_summary(settings: Settings) -> list[str]:
         "same fills and charges as Track C",
         "  C3 is an approved PAPER experiment; never use it for live trading rules without a review.",
     ]
-    if not s.options_track_enabled:
+    if not (s.options_track_enabled or s.options_c2_enabled):
         warning = options_charges_warning(s)
         if warning:
             lines.append(f"  {warning}")

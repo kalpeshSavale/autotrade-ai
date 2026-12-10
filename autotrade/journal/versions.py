@@ -71,9 +71,13 @@ def git_commit(root: Path = PROJECT_ROOT) -> str | None:
 
 
 def build_version(strategy: Any, track: str, code_version: str | None = None,
-                  now: datetime | None = None, name: str | None = None) -> StrategyVersion:
+                  now: datetime | None = None, name: str | None = None,
+                  exit_params: dict[str, Any] | None = None) -> StrategyVersion:
+    """`exit_params` (options_c2): its stop/trailing settings are part of the version too."""
     name = name or getattr(strategy, "name", type(strategy).__name__)
     params = strategy_params(strategy)
+    if exit_params:
+        params = {**params, "exits": exit_params}
     at = now or utc_now()
     return StrategyVersion(
         strategy_version_id=version_id(name, params), params_hash=params_hash(name, params),

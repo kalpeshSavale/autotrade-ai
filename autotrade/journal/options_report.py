@@ -1,4 +1,4 @@
-"""Options journal report (Track C, or the options_c3 experiment) for a date range.
+"""Options journal report (Track C, options_c2, or the options_c3 experiment) for a date range.
 
 Results (trades, win rate, average win/loss, expectancy, charges, net P&L),
 broken down by exit reason, CE vs PE, hour of entry and days to expiry; the
@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
 
-from autotrade.db.models import OPTIONS_C3_TRACK, OPTIONS_TRACK, PaperTrade
+from autotrade.db.models import OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, PaperTrade
 from autotrade.journal.exclusions import Exclusions, load_exclusions
 from autotrade.journal.report import Group, _day_bounds, _pct, _rs
 from autotrade.timeutils import IST
@@ -40,8 +40,13 @@ EXIT_LABELS = {"STOP_LOSS": "SL (stop-loss)", "TARGET": "target", "TIME_STOP": "
                "OPPOSITE_CROSS": "opposite cross", "SQUARE_OFF": "15:15 square-off",
                "KILL_SWITCH": "kill switch", "DAILY_LOSS": "daily loss stop",
                "STALE_PREVIOUS_DAY": "left over from an earlier day",
-               "TRACK_DISABLED": "track switched off (error)"}
+               "TRACK_DISABLED": "track switched off (error)",
+               # options_c2
+               "AUTO_STOP": "ATR auto stop (futures)", "SIGNAL_CANDLE_STOP": "signal-candle stop",
+               "HARD_CAP": "premium hard cap", "BREAKEVEN_STOP": "breakeven stop", "TRAIL_STOP": "trailing stop",
+               "STOP_STATE_LOST": "stop state lost (restart)"}
 TRACK_NAMES = {OPTIONS_TRACK: "NIFTY OPTIONS (Track C)",
+               OPTIONS_C2_TRACK: "NIFTY OPTIONS C2 (automatic ATR stop + trailing target)",
                OPTIONS_C3_TRACK: "NIFTY OPTIONS C3 (EXPERIMENT: no stop-loss, no daily limit)"}
 COSTS, NO_DATA, DIRECTION, IV_DROP, TIME_DECAY, OTHER = (
     "costs (charges/spread)", "not enough data", "direction wrong", "IV drop", "time decay", "other")
@@ -220,6 +225,9 @@ def format_options_report(r: OptionsReport) -> str:
             f"  Avg premium MFE     : {_rs(mfe, signed=False)}  MAE: {_rs(mae, signed=False)}  n={n_mfe}",
             f"  Avg futures move    : {_num(fut, 3, signed=True)}%  n={n_fut}"]
 
+    if r.track == OPTIONS_C2_TRACK:
+        out += c2_stop_lines(r.trades)
+
     losers = r.losers
     out.append(f"LOSS ATTRIBUTION (ESTIMATE) — {len(losers)} losing trade(s); flat = futures within "
                f"+/-{FLAT_BAND_PCT:g}%, IV drop = {IV_DROP_POINTS:g}+ points")
@@ -232,3 +240,27 @@ def format_options_report(r: OptionsReport) -> str:
                    f"IV {_num(_get(trade, 'iv_change_pct_points'), signed=True)} pts"
                    f"  -> {attribute_loss(trade)}")
     return "\n".join(out)
+
+
+def c2_stop_lines(trades: list[PaperTrade]) -> list[str]:
+    """options_c2: the automatic stop and the trailing stop, from each trade's saved plan."""
+    plans = [(t, t.details["plan"]) for t in trades if isinstance(t.details.get("plan"), dict)]
+    out = [f"AUTO STOP AND TRAILING (options_c2) — {len(plans)} of {len(trades)} trade(s) have the stop record"]
+    if not plans:
+        return out
+    atr, n = _mean([p.get("atr") for _, p in plans])
+    points, _ = _mean([p.get("stop_points") for _, p in plans])
+    risk, _ = _mean([p.get("risk_r") for _, p in plans])
+    peak, _ = _mean([p.get("peak_gain") for _, p in plans])
+    in_r, n_r = _mean([t.net_pnl / p["risk_r"] for t, p in plans if p.get("risk_r")])
+    clamped = sum(1 for _, p in plans if p.get("clamped"))
+    breakeven = sum(1 for _, p in plans if p.get("trailing"))
+    moves, _ = _mean([len(p.get("stop_moves") or []) for _, p in plans])
+    out += [f"  Avg ATR(14) at entry : {_num(atr)} futures pts  n={n}",
+            f"  Avg stop distance    : {_num(points)} futures pts ({clamped} of {n} clamped to min/max)",
+            f"  Avg R (est. loss)    : {_rs(risk, signed=False)}  n={n}",
+            f"  Reached breakeven    : {breakeven} of {n} ({breakeven / n * 100:.0f}%)",
+            f"  Avg peak gain        : {_rs(peak)}  n={n}",
+            f"  Avg result in R      : {_num(in_r, signed=True)} R (net P&L / R)  n={n_r}",
+            f"  Avg stop records     : {_num(moves, 1)} per trade (initial stops + every move)"]
+    return out

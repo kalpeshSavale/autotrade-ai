@@ -269,6 +269,7 @@ EXPECTED_INDEXES = {
         "equity_version_date": [("strategy_version_ids.equity_a", 1), ("trade_date", -1)],
         "options_version_date": [("strategy_version_ids.options_c", 1), ("trade_date", -1)],
         "options_c3_version_date": [("strategy_version_ids.options_c3", 1), ("trade_date", -1)],
+        "options_c2_version_date": [("strategy_version_ids.options_c2", 1), ("trade_date", -1)],
     },
     "strategy_versions": {
         "uniq_version_id": [("strategy_version_id", 1)],

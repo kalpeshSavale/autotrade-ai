@@ -12,14 +12,14 @@ from pydantic import BaseModel
 
 from autotrade.alerts.startup_state import TrackState, collect_startup_state
 from autotrade.broker.rate_limit_breaker import RateLimitBreaker
-from autotrade.db.models import EQUITY_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK
+from autotrade.db.models import EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK
 from autotrade.engine.live_session import HEARTBEAT_KEY
 from autotrade.engine.market_hours import is_weekend, market_close_at, market_open_at
 from autotrade.log_redaction import redact_text, short_error
 from autotrade.ops.bot_control import BotControl, BotStatus
 from autotrade.timeutils import IST, ensure_utc
 
-TRACKS = [EQUITY_TRACK, OPTIONS_TRACK, OPTIONS_C3_TRACK]
+TRACKS = [EQUITY_TRACK, OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK]
 LOOP_STATUS_FILE = "loop_status.json"
 RATE_LIMIT_FILE = "history_rate_limit.json"
 HEARTBEAT_STALE_AFTER = timedelta(seconds=90)  # the trader writes one every 30 s

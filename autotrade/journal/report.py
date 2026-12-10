@@ -17,12 +17,14 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Any, Iterable
 
-from autotrade.db.models import EQUITY_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, OPTIONS_TRACKS, PaperTrade, Signal
+from autotrade.db.models import (EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, OPTIONS_TRACKS,
+                                 PaperTrade, Signal)
 from autotrade.journal.exclusions import Exclusions, load_exclusions
 from autotrade.timeutils import IST, UTC
 
 TRACK_TITLES = {EQUITY_TRACK: "EQUITY (Track A)", OPTIONS_TRACK: "NIFTY OPTIONS (Track C)",
-                OPTIONS_C3_TRACK: "NIFTY OPTIONS C3 (EXPERIMENT: no stop-loss, no daily limit)"}
+                OPTIONS_C3_TRACK: "NIFTY OPTIONS C3 (EXPERIMENT: no stop-loss, no daily limit)",
+                OPTIONS_C2_TRACK: "NIFTY OPTIONS C2 (automatic ATR stop + trailing target)"}
 NO_OUTCOME = "NOT RECORDED"  # signals saved before the journal existed
 
 

@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from autotrade.alerts.manager import AlertManager
-from autotrade.db.models import EQUITY_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK
+from autotrade.db.models import EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK
 from autotrade.engine.market_hours import market_close_at, market_open_at
 from autotrade.timeutils import IST, ensure_utc, utc_now
 
@@ -50,12 +50,16 @@ class AlertMonitor:
         options: Any = None,
         watchdog: "LoopWatchdog | None" = None,
         options_c3: Any = None,
+        options_c2: Any = None,
     ) -> None:
         self.alerts = alerts
         self.live = live  # LiveSession
         self.options = options  # IsolatedTrack (or None)
         self.options_c3 = options_c3  # IsolatedTrack of the no-stop-loss experiment (or None)
         self._c3_disabled_seen = False
+        self.options_c2 = options_c2  # IsolatedTrack of options_c2 (ATR stop + trailing target) or None
+        self._c2_stop_seen = False
+        self._c2_disabled_seen = False
         self.watchdog = watchdog
         self._feed_bad_since: datetime | None = None
         self._manual_on = False
@@ -87,6 +91,9 @@ class AlertMonitor:
         c3 = getattr(self.options_c3, "track", None)
         if c3 is not None:
             pnl[OPTIONS_C3_TRACK] = float(c3.executor.realised_pnl_today)
+        c2 = getattr(self.options_c2, "track", None)
+        if c2 is not None:
+            pnl[OPTIONS_C2_TRACK] = float(c2.executor.realised_pnl_today)
         return pnl
 
     def _check_feed(self, now: datetime) -> None:
@@ -128,6 +135,7 @@ class AlertMonitor:
         self._equity_loss_on = equity_loss
 
     def _check_options(self, now: datetime) -> None:
+        self._check_c2()
         c3_disabled = getattr(self.options_c3, "disabled_reason", None)
         if c3_disabled and not self._c3_disabled_seen:  # options_c3 has no daily limit to watch
             self._c3_disabled_seen = True
@@ -145,6 +153,21 @@ class AlertMonitor:
         if disabled and not self._options_disabled_seen:
             self._options_disabled_seen = True
             self.alerts.options_disabled(disabled)
+
+    def _check_c2(self) -> None:
+        """options_c2: its own daily max loss, and "switched off for today" after an error."""
+        if self.options_c2 is None:
+            return
+        stopped = getattr(getattr(self.options_c2, "track", None), "stopped_reason", None)
+        if stopped and not self._c2_stop_seen:
+            self._c2_stop_seen = True
+            self.alerts.kill_switch("daily loss limit", OPTIONS_C2_TRACK,
+                                    {OPTIONS_C2_TRACK: self.pnl_today().get(OPTIONS_C2_TRACK, 0.0)},
+                                    f"Options C2 stopped for the rest of the day ({stopped}).")
+        disabled = getattr(self.options_c2, "disabled_reason", None)
+        if disabled and not self._c2_disabled_seen:
+            self._c2_disabled_seen = True
+            self.alerts.options_disabled(disabled, OPTIONS_C2_TRACK)
 
     def _check_warmup(self, now: datetime) -> None:
         retrier = getattr(self.live, "warmup_retrier", None)

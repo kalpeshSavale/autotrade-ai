@@ -1,5 +1,5 @@
 """Reports as tables (lists of dicts) for the control panel: daily results per
-track, the trade list, the trade journal and options_c vs options_c3.
+track, the trade list, the trade journal and options_c vs options_c2 vs options_c3.
 
 Days listed in stats_exclusions are left out unless include_excluded=True;
 exclusion_notes() gives the "Excluded: <dates> (<reason>)" lines to show with them,
@@ -10,14 +10,15 @@ from __future__ import annotations
 from datetime import date, timedelta
 from typing import Any
 
-from autotrade.db.models import EQUITY_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK
+from autotrade.db.models import EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK
 from autotrade.journal.exclusions import load_exclusions
-from autotrade.journal.options_compare import SHORT_NAMES, build_comparison, comparison_rows, exit_reason_rows
+from autotrade.journal.options_compare import (COMPARED, SHORT_NAMES, build_comparison, comparison_rows,
+                                              exit_reason_rows)
 from autotrade.journal.report import build_journal_report
 from autotrade.reports.daily_report import build_daily_report
 from autotrade.timeutils import IST
 
-TRACKS = [EQUITY_TRACK, OPTIONS_TRACK, OPTIONS_C3_TRACK]
+TRACKS = [EQUITY_TRACK, OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK]
 MAX_DAYS = 370  # a year is plenty for one screen
 
 
@@ -125,8 +126,8 @@ def journal_tables(repos: Any, first: date, last: date, track: str,
 def comparison_tables(repos: Any, first: date, last: date,
                       include_excluded: bool = False) -> dict[str, list[dict[str, Any]]]:
     c = build_comparison(repos, min(first, last), max(first, last), include_excluded)
-    a, b = SHORT_NAMES[OPTIONS_TRACK], SHORT_NAMES[OPTIONS_C3_TRACK]
+    names = [SHORT_NAMES[t] for t in COMPARED]
     return {
-        "comparison": [{"measure": m, a: x, b: y} for m, x, y in comparison_rows(c)],
-        "exit reasons": [{"exit reason": m, a: x, b: y} for m, x, y in exit_reason_rows(c)],
+        "comparison": [{"measure": m, **dict(zip(names, cells))} for m, *cells in comparison_rows(c)],
+        "exit reasons": [{"exit reason": m, **dict(zip(names, cells))} for m, *cells in exit_reason_rows(c)],
     }

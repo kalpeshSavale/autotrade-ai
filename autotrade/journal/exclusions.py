@@ -21,10 +21,10 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from typing import Any, Iterable, TypeVar
 
-from autotrade.db.models import EQUITY_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, StatsExclusion
+from autotrade.db.models import EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, StatsExclusion
 from autotrade.timeutils import IST
 
-TRACKS = (EQUITY_TRACK, OPTIONS_TRACK, OPTIONS_C3_TRACK)
+TRACKS = (EQUITY_TRACK, OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK)
 MAX_REASON = 300
 ADDED_EVENT = "stats_exclusion.added"
 REMOVED_EVENT = "stats_exclusion.removed"

@@ -66,6 +66,20 @@ LABELS: dict[str, tuple[str, str]] = {
     # options_c3
     "options_c3_enabled": ("Experiment c3 on", "EXPERIMENT without stop-loss, target or daily limit. Paper only; never a basis for live rules."),
     "options_c3_capital": ("Capital (Rs)", "Pretend money for the c3 experiment."),
+    # options_c2
+    "options_c2_enabled": ("Track c2 on", "NIFTY options paper track with an automatic ATR stop and a trailing target."),
+    "options_c2_capital": ("Capital (Rs)", "Pretend money for track c2 (separate from equity, C and c3)."),
+    "options_c2_atr_mult": ("Stop = ATR x", "Futures stop distance as a multiple of ATR(14) on 5-min futures candles."),
+    "options_c2_min_stop_pts": ("Min stop (futures pts)", "The futures stop is never closer than this."),
+    "options_c2_max_stop_pts": ("Max stop (futures pts)", "The futures stop is never further than this."),
+    "options_c2_max_loss_rupees": ("Hard cap per lot (Rs)", "Exit at once when the premium loss reaches this."),
+    "options_c2_breakeven_at_r": ("Breakeven at (x R)", "When the gain reaches this many R, the stop moves to breakeven + charges."),
+    "options_c2_trail_lock_pct": ("Trail: keep % of peak gain", "After breakeven the stop keeps this % of the best gain so far."),
+    "options_c2_time_stop_min": ("Time stop (minutes)", "After this many minutes ..."),
+    "options_c2_time_stop_min_r": ("... exit if gain below (x R)", "... the trade exits only while its gain is below this many R."),
+    "options_c2_daily_max_loss": ("Daily max loss (Rs)", "After this loss (after charges) c2 takes no new trades today."),
+    "options_c2_max_trades_per_day": ("Max trades per day", "No new c2 entries after this many trades in one day."),
+    "options_c2_sl_slippage_buffer_pct": ("Stop slippage margin (% of R)", "The pre-entry worst-case check adds this margin to R."),
     # alerts
     "alerts_enabled": ("Telegram alerts on", "Master switch. Off = no Telegram messages at all (trading is not affected)."),
     "alerts_trades": ("Message for every trade", "A Telegram message for every paper entry and exit."),
@@ -140,6 +154,15 @@ GROUPS: list[Group] = [
         "time stop and fills as track C, but no premium stop-loss, no target and no daily loss "
         "limit. Its rules cannot be changed here. Never use its results for live trading rules "
         "without a separate review."), fields=["options_c3_enabled", "options_c3_capital"]),
+    Group(key="options_c2", title="Options track c2 (ATR stop + trailing)", intro=(
+        "Paper only. Same signals, entry window, 1 lot, fills and charges as track C, but an automatic "
+        "stop from the NIFTY futures ATR (or a close beyond the signal candle), a premium hard cap, and a "
+        "trailing stop instead of a fixed target. R = the estimated premium loss at the futures stop."),
+        fields=["options_c2_enabled", "options_c2_capital", "options_c2_atr_mult", "options_c2_min_stop_pts",
+                "options_c2_max_stop_pts", "options_c2_max_loss_rupees", "options_c2_breakeven_at_r",
+                "options_c2_trail_lock_pct", "options_c2_time_stop_min", "options_c2_time_stop_min_r",
+                "options_c2_daily_max_loss", "options_c2_max_trades_per_day",
+                "options_c2_sl_slippage_buffer_pct"]),
     Group(key="alerts", title="Alerts (Telegram)", fields=["alerts_enabled", "alerts_trades"]),
     Group(key="charges", title="Charges", fields=[
         "brokerage_pct", "brokerage_max_per_order", "brokerage_min_per_order", "stt_sell_pct",

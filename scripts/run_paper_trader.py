@@ -20,9 +20,10 @@ What it does:
   8. Optional Telegram alerts (start/stop, problems, trades, 15:31 summary).
      They run in the background and can never slow down or stop trading.
   9. Optional options paper tracks on the same login and websocket:
-     Track C (OPTIONS_TRACK_ENABLED) and the options_c3 EXPERIMENT without
+     Track C (OPTIONS_TRACK_ENABLED), options_c2 with an automatic ATR stop and a
+     trailing target (OPTIONS_C2_ENABLED) and the options_c3 EXPERIMENT without
      stop-loss / daily limit (OPTIONS_C3_ENABLED). Each is isolated: if one
-     fails, the other one and the equity track keep running.
+     fails, the others and the equity track keep running.
 If MongoDB goes down during the day, the trader keeps running: new entries
 are blocked, open paper positions are still managed (stop-loss, target,
 15:15 square-off), and the connection is retried with growing waits.
@@ -99,7 +100,7 @@ from autotrade.execution.factory import create_executor  # noqa: E402
 from autotrade.log_redaction import ConsoleFormatter, install_log_redaction, short_error  # noqa: E402
 from autotrade.journal.runs import RunRecorder  # noqa: E402
 from autotrade.journal.versions import build_version, git_commit  # noqa: E402
-from autotrade.options.profiles import OPTIONS_C, OPTIONS_C3, OptionsProfile  # noqa: E402
+from autotrade.options.profiles import OPTIONS_C, OPTIONS_C2, OPTIONS_C3, OptionsProfile  # noqa: E402
 from autotrade.options.setup import build_options_track  # noqa: E402
 from autotrade.reports.daily_report import (build_daily_report, format_daily_report,  # noqa: E402
                                             format_memory_summary)
@@ -272,7 +273,7 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
     # Telegram alerts (optional). Sending happens in a background thread.
     notifier = create_notifier(settings)
     alerts = AlertManager.from_settings(settings, notifier)
-    options_profiles = [p for p in (OPTIONS_C, OPTIONS_C3) if p.enabled(settings)]
+    options_profiles = [p for p in (OPTIONS_C, OPTIONS_C2, OPTIONS_C3) if p.enabled(settings)]
     tracks = [EQUITY_TRACK] + [p.track for p in options_profiles]
     # "Bot STARTED" is sent once today's state has been read from MongoDB (below).
 
@@ -288,7 +289,7 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
             alerts.resolved("mongodb")
 
     client = mongo.create_client(settings)
-    session = feed = live = retrier = executor = options = options_c3 = monitor = None
+    session = feed = live = retrier = executor = options = options_c2 = options_c3 = monitor = None
     host_lock: HostLock | None = None
     recorder: RunRecorder | None = None
     watchdog: LoopWatchdog | None = None
@@ -401,16 +402,18 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
                                           feed, alerts, reporter, recorder, journal, history)
             if started is None:
                 continue
-            history = started.track.history  # options_c3 reuses options_c's futures candles
+            history = started.track.history  # the next options track reuses these futures candles
             if profile is OPTIONS_C3:
                 options_c3 = started
+            elif profile is OPTIONS_C2:
+                options_c2 = started
             else:
                 options = started
         live = LiveSession(engine, aggregator, feed, {i.token: i.symbol for i in instruments},
                            reporter, gap_filler=GapFiller(fetcher, by_symbol, reporter,
                                                           background=retrier, background_under=gentle),
                            warmup_retrier=retrier,
-                           side_tracks=[t for t in (options, options_c3) if t is not None],
+                           side_tracks=[t for t in (options, options_c2, options_c3) if t is not None],
                            exit_thread=True)  # prices + exits on their own thread
         if not wait_for_market_open(utc_now, time.sleep, reporter,
                                     heartbeat=lambda at: live.write_heartbeat(at, "waiting_for_open"),
@@ -426,10 +429,10 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
             on_exit=lambda why: exit_after_stall(why, alerts, notifier, guard),
             status_file=LOG_DIR / LOOP_STATUS_FILE)
         engine.executor.risk.loop_status = watchdog
-        for side in (options, options_c3):
+        for side in (options, options_c2, options_c3):
             if side is not None:
                 side.track.risk.loop_status = watchdog
-        monitor = AlertMonitor(alerts, live, options, watchdog, options_c3=options_c3)
+        monitor = AlertMonitor(alerts, live, options, watchdog, options_c3=options_c3, options_c2=options_c2)
         live.watchers.append(monitor)
         watchdog.start()
         reporter.info("Connecting to the live price feed. One line per 5-minute candle batch follows. "
@@ -505,7 +508,7 @@ def start_options_track(profile: OptionsProfile, settings: object, repos: Reposi
                         scrip_rows: list, fetcher: CandleFetcher, session: object, feed: object,
                         alerts: AlertManager, reporter: EventReporter, recorder: RunRecorder,
                         journal: object, history: object = None) -> object:
-    """Build one options paper track (options_c or the options_c3 experiment).
+    """Build one options paper track (options_c, options_c2 or the options_c3 experiment).
     Returns its IsolatedTrack, or None if it could not start (a warning is shown)."""
     try:
         isolated = build_options_track(settings, repos, scrip_rows, fetcher,  # type: ignore[arg-type]
@@ -514,11 +517,13 @@ def start_options_track(profile: OptionsProfile, settings: object, repos: Reposi
         isolated.reporter.listeners.append(alerts.on_report)
         track = isolated.track
         track.journal, track.executor.run_id = journal, journal.run_id  # type: ignore[attr-defined]
+        exits = c2_exit_params(settings) if profile is OPTIONS_C2 else None
         recorder.add_track(profile.track, build_version(
-            track.strategy, profile.track, recorder.code_version, name=profile.strategy_name), {
+            track.strategy, profile.track, recorder.code_version, name=profile.strategy_name,
+            exit_params=exits), {
             "future": track.future_symbol, "options_expiry": track.universe.expiry.isoformat(),
-            "lot_size": track.universe.lot_size, "stop_loss": profile.use_stops,
-            "daily_limit": profile.use_daily_limit, "capital": track.capital})
+            "lot_size": track.universe.lot_size, "stop_loss": profile.use_stops or profile is OPTIONS_C2,
+            "daily_limit": profile.use_daily_limit, "capital": track.capital, **({"exits": exits} if exits else {})})
         return isolated
     except Exception as exc:
         logging.getLogger(__name__).exception("%s track could not start", profile.tag)
@@ -526,6 +531,14 @@ def start_options_track(profile: OptionsProfile, settings: object, repos: Reposi
                          f"the other tracks continue without it.")
         alerts.options_disabled(f"could not start ({short_error(exc)})", profile.track)
         return None
+
+
+def c2_exit_params(settings: object) -> dict:
+    """options_c2's stop and trailing settings (saved with its strategy version)."""
+    return {name.removeprefix("options_c2_"): getattr(settings, name) for name in (
+        "options_c2_atr_mult", "options_c2_min_stop_pts", "options_c2_max_stop_pts",
+        "options_c2_max_loss_rupees", "options_c2_breakeven_at_r", "options_c2_trail_lock_pct",
+        "options_c2_time_stop_min", "options_c2_time_stop_min_r")}
 
 
 def finish_alerts(alerts: AlertManager, notifier: object, repos: Repositories | None,

@@ -51,6 +51,10 @@ OPTIONS_FIELDS = (
     "options_sebi_fee_per_crore", "options_stamp_duty_buy_pct", "options_gst_pct",
     "options_charges_verified", "options_risk_free_rate_pct",
     "options_c3_enabled", "options_c3_capital", "options_sl_slippage_buffer_pct",
+    *("options_c2_enabled", "options_c2_capital", "options_c2_atr_mult", "options_c2_min_stop_pts",
+      "options_c2_max_stop_pts", "options_c2_max_loss_rupees", "options_c2_breakeven_at_r",
+      "options_c2_trail_lock_pct", "options_c2_time_stop_min", "options_c2_time_stop_min_r",
+      "options_c2_daily_max_loss", "options_c2_max_trades_per_day", "options_c2_sl_slippage_buffer_pct"),
 )
 
 # Robustness settings (timeouts, rate-limit pause, stall handling). Blank = default.
@@ -247,6 +251,27 @@ class Settings(BaseSettings):
     # margin, as a % of the stop amount: 20 -> Rs 250 stop + Rs 50 margin + charges.
     options_sl_slippage_buffer_pct: float = Field(default=20.0, ge=0, le=200)
 
+    # --- OPTIONS PAPER TRACK "options_c2": AUTOMATIC stop + TRAILING target (paper only) ---
+    # Same signals, entry window, 1 lot, buy-only lock, fills and charges as options_c.
+    # Stop: the NIFTY futures move against the position by ATR(14, 5-min) x ATR_MULT,
+    # kept between MIN and MAX points, or a futures candle closes beyond the signal
+    # candle's low (CALL) / high (PUT). Hard cap: premium loss of MAX_LOSS_RUPEES per lot.
+    # R = estimated premium loss at that stop. At BREAKEVEN_AT_R x R gain the stop moves
+    # to breakeven + charges, then trails at TRAIL_LOCK_PCT of the peak gain. No target.
+    options_c2_enabled: bool = False
+    options_c2_capital: float = Field(default=50_000.0, gt=0)  # rupees, its own paper capital
+    options_c2_atr_mult: float = Field(default=1.0, ge=0.25, le=5)
+    options_c2_min_stop_pts: float = Field(default=25.0, ge=5, le=500)  # futures points
+    options_c2_max_stop_pts: float = Field(default=60.0, ge=5, le=500)  # futures points
+    options_c2_max_loss_rupees: float = Field(default=1_500.0, ge=100, le=20_000)  # premium, per lot
+    options_c2_breakeven_at_r: float = Field(default=1.0, ge=0.25, le=10)
+    options_c2_trail_lock_pct: float = Field(default=50.0, ge=10, le=95)  # % of the peak gain kept
+    options_c2_time_stop_min: int = Field(default=45, ge=5, le=330)
+    options_c2_time_stop_min_r: float = Field(default=0.5, ge=0, le=10)  # ... exit only below this x R
+    options_c2_daily_max_loss: float = Field(default=2_000.0, ge=100, le=100_000)  # after charges
+    options_c2_max_trades_per_day: int = Field(default=3, ge=1, le=20)
+    options_c2_sl_slippage_buffer_pct: float = Field(default=20.0, ge=0, le=200)  # pre-entry check
+
     # --- Network timeouts and stall handling (10 Dec 2026 fixes) ---
     # Every Angel One REST call (login, LTP, candles) gives up after this many seconds.
     broker_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
@@ -313,6 +338,8 @@ class Settings(BaseSettings):
                 < self.options_square_off_time):
             raise ValueError("Options times must be in order: OPTIONS_ENTRY_START_TIME < "
                              "OPTIONS_ENTRY_END_TIME < OPTIONS_SQUARE_OFF_TIME")
+        if self.options_c2_min_stop_pts > self.options_c2_max_stop_pts:
+            raise ValueError("OPTIONS_C2_MIN_STOP_PTS must not be more than OPTIONS_C2_MAX_STOP_PTS")
         if self.brokerage_min_per_order > self.brokerage_max_per_order:
             raise ValueError("BROKERAGE_MIN_PER_ORDER must not be more than BROKERAGE_MAX_PER_ORDER")
         return self

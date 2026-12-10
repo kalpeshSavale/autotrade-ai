@@ -39,8 +39,11 @@ OPTIONS_TRACK = "options_c"
 # EXPERIMENT (paper only): same signals as options_c but NO stop-loss, NO target and
 # NO daily loss limit. Never use its results as the basis for live trading rules.
 OPTIONS_C3_TRACK = "options_c3"
-OPTIONS_TRACKS = (OPTIONS_TRACK, OPTIONS_C3_TRACK)
-Track = Literal["equity_a", "options_c", "options_c3"]
+# Paper track: same signals as options_c, but an AUTOMATIC stop from the futures ATR and a
+# TRAILING target instead of a fixed rupee stop and target (see options/track_c2.py).
+OPTIONS_C2_TRACK = "options_c2"
+OPTIONS_TRACKS = (OPTIONS_TRACK, OPTIONS_C3_TRACK, OPTIONS_C2_TRACK)
+Track = Literal["equity_a", "options_c", "options_c3", "options_c2"]
 
 
 def track_query(track: str | None) -> dict[str, Any]:

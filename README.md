@@ -141,12 +141,38 @@ Then open http://127.0.0.1:8501 in a browser on the same PC. Its pages are:
   `scripts\start_trading_day.ps1` in a new window. Stop is graceful.
 * **Settings** — forms per track. Every change is written to the audit log and sent
   as a Telegram message.
-* **Reports** (daily, trades, journal, options c vs c3, excluded days), **Setup** (setup
+* **Reports** (daily, trades, journal, options c vs c2 vs c3, excluded days), **Setup** (setup
   checks, public IP for Atlas) and **Logs** (redacted logs and stall dumps).
 
 The panel never shows secrets. Optional password: put
 `PANEL_PASSWORD=<hash from scripts\hash_panel_password.py>` in `.env`.
 For the Linux server (systemd + Tailscale), see `deploy/README.md`.
+
+## Options track c2 (automatic stop + trailing target)
+
+A third NIFTY options PAPER track, switched on with `options_c2_enabled` (Settings page →
+"Options track c2"). It uses the same signals, entry window (09:30–14:00), 1 lot, buy-only
+lock, fills and charges as track C, and the same 15:15 exit, opposite-cross exit and kill
+switch. Only the exits differ:
+
+* **Automatic stop:** at entry, ATR(14) of the 5-minute NIFTY futures candles × 1.0, kept
+  between 25 and 60 futures points. Exit when the futures move that far against the
+  position, or when a 5-minute futures candle closes beyond the signal candle's low
+  (CALL) / high (PUT).
+* **Hard cap:** exit when the premium loss reaches Rs 1,500 per lot.
+* **R** = the estimated premium loss at the futures stop (recorded on every trade).
+* **Trailing, no target:** at 1R gain the stop moves to breakeven + charges, then keeps
+  50% of the best gain so far.
+* **Time stop:** after 45 minutes, exit only if the gain is below 0.5R.
+* **Daily limits:** max loss Rs 2,000 (with the worst-case check before each entry) and
+  at most 3 trades a day. Any error switches only c2 off for the day.
+
+Every number above is a setting. Compare it with track C and the c3 experiment:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\options_report.py --compare --from 2026-12-01
+.\.venv\Scripts\python.exe scripts\options_report.py --track options_c2 --from 2026-12-01
+```
 
 ## Excluding a day from the statistics
 

@@ -24,7 +24,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from autotrade.alerts.telegram import DisabledNotifier, Notifier
-from autotrade.db.models import EQUITY_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK
+from autotrade.db.models import EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK
 from autotrade.engine.market_hours import ist_clock
 from autotrade.engine.reporter import rupees
 from autotrade.risk.loss_precheck import PRECHECK_WORDS
@@ -36,8 +36,9 @@ PROBLEM_REPEAT = timedelta(minutes=10)
 BLOCKED_REPEAT = timedelta(minutes=30)  # "entry blocked by the pre-check": at most this often
 SYSTEM = "System"
 TRACK_LABELS = {EQUITY_TRACK: "Equity (A)", OPTIONS_TRACK: "Options (C)",
-                OPTIONS_C3_TRACK: "Options C3 (EXPERIMENT, no SL)"}
-EVENT_TRACKS = {"engine": EQUITY_TRACK, "options": OPTIONS_TRACK, "options_c3": OPTIONS_C3_TRACK}
+                OPTIONS_C3_TRACK: "Options C3 (EXPERIMENT, no SL)", OPTIONS_C2_TRACK: "Options C2 (ATR stop + trail)"}
+EVENT_TRACKS = {"engine": EQUITY_TRACK, "options": OPTIONS_TRACK, "options_c3": OPTIONS_C3_TRACK,
+                "options_c2": OPTIONS_C2_TRACK}
 ATLAS_HINT = ("If this keeps happening, check MongoDB Atlas -> Network Access: your current "
               "internet IP address must be on the IP Access List.")
 
@@ -135,6 +136,9 @@ class AlertManager:
                  f"Equity capital: {rupees(s.paper_capital)}"]
         if OPTIONS_TRACK in tracks:
             lines.append(f"Options capital: {rupees(s.options_capital)}")
+        if OPTIONS_C2_TRACK in tracks:
+            lines.append(f"Options C2 capital: {rupees(s.options_c2_capital)} "
+                         f"(automatic ATR stop + trailing target, paper only)")
         if OPTIONS_C3_TRACK in tracks:
             lines.append(f"Options C3 capital: {rupees(s.options_c3_capital)} "
                          f"(EXPERIMENT: no stop-loss, no daily limit, paper only)")
@@ -246,7 +250,9 @@ class AlertManager:
 
     def trade_entry(self, track: str, d: dict[str, Any]) -> None:
         side = d.get("direction") or "BUY"
-        if d.get("stop_loss") is None and d.get("target") is None and track == OPTIONS_C3_TRACK:
+        if d.get("stops_text"):  # options_c2: automatic stop + trailing target
+            stops = str(d["stops_text"])
+        elif d.get("stop_loss") is None and d.get("target") is None and track == OPTIONS_C3_TRACK:
             stops = "NO stop-loss, NO target (experiment)"
         else:
             stops = f"Stop-loss {d.get('stop_loss') or 0:.2f} | target {d.get('target') or 0:.2f}"

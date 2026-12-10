@@ -29,6 +29,11 @@ same signals, window, lot, fills and charges, but NO stop-loss, NO target and
 NO daily max loss. Its exits are only OPPOSITE_CROSS, TIME_STOP, SQUARE_OFF
 and KILL_SWITCH. Every record it writes carries track="options_c3".
 
+options_c2 (options/track_c2.py) is a subclass: it replaces the fixed stop and
+target with an automatic futures-ATR stop and a trailing stop through the small
+hooks below (_pre_entry_check, _on_future_tick, _on_closed_candle, ...). For
+options_c and options_c3 every hook does exactly what this class always did.
+
 This class never talks to the broker's order system. It only receives
 websocket messages and the time, and uses the read-only gateway for an
 index price if the spot feed is silent.
@@ -93,6 +98,10 @@ def options_strategy(settings: Settings) -> EmaVwapRsiStrategy:
 
 
 class OptionsTrack:
+    # Requested exits that fill at once with the last known quote (others wait up to
+    # PENDING_EXIT_WAIT for the next option tick first).
+    URGENT_EXITS: tuple[str, ...] = ("SQUARE_OFF", "KILL_SWITCH", "TIME_STOP", "DAILY_LOSS")
+
     def __init__(
         self,
         settings: Settings,
@@ -161,7 +170,8 @@ class OptionsTrack:
                 entry_charges=ChargeBreakdown(**p.details.get("entry_charges", {})),
                 last_price=float(p.last_price or p.avg_price),
                 strategy_version_id=p.details.get("strategy_version_id"),
-                entry_snapshot=p.details.get("entry_snapshot") or {}))
+                entry_snapshot=p.details.get("entry_snapshot") or {},
+                plan=p.details.get("plan") or {}))
             self.options_by_token.setdefault(contract.token, contract)
             if ist_today(p.opened_at) != ist_today(now):
                 self._close(p.last_price or p.avg_price, p.last_price or p.avg_price, now,
@@ -206,6 +216,7 @@ class OptionsTrack:
             self.last_future = q
             self.aggregator.add_tick(QuoteTick(symbol=self.future_symbol, price=q.ltp,
                                                cumulative_volume=q.cumulative_volume, timestamp=q.timestamp))
+            self._on_future_tick(q)
         elif q.exchange_type == NSE_CM and q.token == self.universe.index.token:
             self.spot = q
             self._refresh_strikes()
@@ -276,6 +287,7 @@ class OptionsTrack:
             if (pos.contract.option_type == "CE" and flags.get("short_cross")) or \
                     (pos.contract.option_type == "PE" and flags.get("cross")):
                 self._request_exit("OPPOSITE_CROSS", end)
+        self._on_closed_candle(candle, end)
 
         if signal is None:
             return
@@ -370,20 +382,19 @@ class OptionsTrack:
             self._skip(pending.signal, f"1 lot of {contract.trading_symbol} costs {rupees(cost)}, more "
                                        f"than options capital {rupees(self.capital)}", now)
             return
-        precheck = self._worst_case_reason(fill, contract.lot_size * LOTS_PER_TRADE)
+        at = ensure_utc(q.timestamp)
+        precheck, plan = self._pre_entry_check(contract, planned, fill, q, pending, at)
         if precheck is not None:
             self._skip(pending.signal, precheck, now)
             return
-        at = ensure_utc(q.timestamp)
         self.pending_entry = None
         pos = self.executor.buy_to_open(
             contract, planned, fill, at, pending.signal, source,
-            entry_snapshot=self._fill_snapshot(contract, at, planned, fill, q, spot=pending.spot))
+            entry_snapshot=self._fill_snapshot(contract, at, planned, fill, q, spot=pending.spot), plan=plan)
+        self._after_entry(pos, at)
         self.journal.entered(pending.signal, at, pos.entry_order_id, contract.trading_symbol)
-        time_stop = ist_clock(at + timedelta(minutes=self.settings.options_time_stop_min))
-        stops = (f"stop {pos.stop_loss:.2f}, target {pos.target:.2f}"
-                 if pos.stop_loss is not None and pos.target is not None
-                 else f"NO stop-loss, NO target ({EXPERIMENT_NOTE})")
+        time_stop = ist_clock(at + timedelta(minutes=self._time_stop_minutes()))
+        stops = self._stops_text(pos)
         self.reporter.emit("entry", (
             f"{self.tag} {ist_clock(at)}   ENTRY    PAPER BUY {contract.trading_symbol} x{pos.quantity} "
             f"(1 lot) @ {fill:.2f} [{source}; planned {planned:.2f}, slippage {fill - planned:+.2f}] "
@@ -391,7 +402,35 @@ class OptionsTrack:
             symbol=contract.trading_symbol, planned=planned, fill=fill, price=fill,
             direction="BUY", quantity=pos.quantity, stop_loss=pos.stop_loss, target=pos.target,
             at=at, note=f"Spot {pending.spot:.2f} -> ATM {contract.strike:g} {contract.option_type} "
-                        f"(1 lot); time stop {time_stop}")
+                        f"(1 lot); time stop {time_stop}", **self._entry_alert_details(pos))
+
+    # ------------------------------------------------------------ hooks (options_c2 overrides them)
+
+    def _pre_entry_check(self, contract: OptionContract, planned: float, fill: float, q: Quote,
+                         pending: PendingEntry, at: datetime) -> tuple[str | None, dict[str, Any]]:
+        """Last check before the fill: (skip reason or None, plan saved on the position)."""
+        return self._worst_case_reason(fill, contract.lot_size * LOTS_PER_TRADE), {}
+
+    def _after_entry(self, pos: OptionPosition, at: datetime) -> None:
+        """Called right after a paper entry filled."""
+
+    def _stops_text(self, pos: OptionPosition) -> str:
+        return (f"stop {pos.stop_loss:.2f}, target {pos.target:.2f}"
+                if pos.stop_loss is not None and pos.target is not None
+                else f"NO stop-loss, NO target ({EXPERIMENT_NOTE})")
+
+    def _entry_alert_details(self, pos: OptionPosition) -> dict[str, Any]:
+        """Extra details for the entry event (and its Telegram alert)."""
+        return {}
+
+    def _time_stop_minutes(self) -> int:
+        return self.settings.options_time_stop_min
+
+    def _on_future_tick(self, q: Quote) -> None:
+        """Every NIFTY futures tick."""
+
+    def _on_closed_candle(self, candle: Candle, end: datetime) -> None:
+        """Every complete 5-minute futures candle, after the opposite-cross check."""
 
     def _worst_case_reason(self, fill: float, quantity: int) -> str | None:
         """Pre-entry worst-case daily loss check; None = OK. Skipped without a stop or a limit."""
@@ -444,6 +483,10 @@ class OptionsTrack:
         pos = self.executor.position
         if pos is None:
             return
+        self._clock_exit_rules(pos, now)
+        self._fill_pending_exit(pos, now)
+
+    def _clock_exit_rules(self, pos: OptionPosition, now: datetime) -> None:
         s = self.settings
         if now >= ensure_utc(pos.entry_time) + timedelta(minutes=s.options_time_stop_min):
             self._request_exit("TIME_STOP", now)
@@ -451,10 +494,12 @@ class OptionsTrack:
             self._request_exit("SQUARE_OFF", now)
         if self.daily_max_loss is not None and self.executor.daily_pnl() <= -self.daily_max_loss:
             self._request_exit("DAILY_LOSS", now)
+
+    def _fill_pending_exit(self, pos: OptionPosition, now: datetime) -> None:
         if self.pending_exit is None:
             return
         reason, since = self.pending_exit
-        urgent = reason in ("SQUARE_OFF", "KILL_SWITCH", "TIME_STOP", "DAILY_LOSS")
+        urgent = reason in self.URGENT_EXITS
         q = self.quotes.get(pos.contract.token)
         if (urgent or now - since >= PENDING_EXIT_WAIT) and q is not None:
             self._exit_with_quote(q, now, reason)
