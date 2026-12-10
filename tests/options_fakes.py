@@ -13,6 +13,7 @@ from autotrade.config import Settings
 from autotrade.db.models import Signal
 from autotrade.engine.reporter import EventReporter
 from autotrade.options.contracts import build_universe
+from autotrade.options.profiles import OPTIONS_C, OptionsProfile
 from autotrade.options.track import OptionsTrack
 from autotrade.timeutils import UTC, ensure_utc
 from tests.conftest import FAKE_SECRETS
@@ -130,15 +131,17 @@ def options_settings(**overrides: Any) -> Settings:
 class OptRig:
     """An OptionsTrack on mongomock with a scripted strategy, driven by fake messages."""
 
-    def __init__(self, repos, script=None, settings: Settings | None = None, day: date = DAY) -> None:
+    def __init__(self, repos, script=None, settings: Settings | None = None, day: date = DAY,
+                 profile: OptionsProfile = OPTIONS_C) -> None:
         self.repos = repos
         self.lines: list[str] = []
         self.settings = settings or options_settings()
         self.universe = build_universe(scrip_rows(), day)
         self.feed = GroupFeed()
-        reporter = EventReporter(repos.audit_log, print_fn=self.lines.append, event_prefix="options")
+        reporter = EventReporter(repos.audit_log, print_fn=self.lines.append,
+                                 event_prefix=profile.event_prefix)
         self.track = OptionsTrack(self.settings, repos, self.universe, reporter, feed=self.feed,
-                                  started_at=ist(9, 0, day=day))
+                                  started_at=ist(9, 0, day=day), profile=profile)
         self.track.strategy = ScriptedOptions(script)  # type: ignore[assignment]
         self.track.start(ist(9, 0, day=day))
         self.track.subscribe()

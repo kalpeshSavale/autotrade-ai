@@ -2,7 +2,7 @@
 daily summaries. Nothing here talks to the broker.
 
 Queries take a `track` argument: "equity_a" (the default, also matches old
-records without a track), "options_c", or None for all tracks. This keeps the
+records without a track), "options_c", "options_c3", or None for all tracks. This keeps the
 equity track's counts (trades today, P&L, open positions) free of options records."""
 
 from __future__ import annotations
@@ -84,13 +84,15 @@ class PositionRepository(Repository[Position]):
     model = Position
 
     def upsert(self, position: Position) -> Position:
-        """Save the position for its symbol (one document per symbol)."""
+        """Save the position for its symbol AND track (one document per symbol per track).
+        Two options tracks can hold the same contract at the same time."""
         position = Position.model_validate({**position.model_dump(), "updated_at": utc_now()})
-        self.collection.replace_one({"symbol": position.symbol}, to_document(position), upsert=True)
+        self.collection.replace_one({"symbol": position.symbol, **track_query(position.track)},
+                                    to_document(position), upsert=True)
         return position
 
-    def get(self, symbol: str) -> Position | None:
-        return self._load(self.collection.find_one({"symbol": symbol}))
+    def get(self, symbol: str, track: str | None = EQUITY_TRACK) -> Position | None:
+        return self._load(self.collection.find_one({"symbol": symbol, **track_query(track)}))
 
     def find_open(self, track: str | None = EQUITY_TRACK) -> list[Position]:
         query = {"status": "OPEN", **track_query(track)}

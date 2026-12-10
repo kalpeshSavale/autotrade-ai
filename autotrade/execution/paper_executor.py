@@ -41,6 +41,7 @@ from autotrade.execution.costs import ChargeBreakdown, ChargeRates, order_charge
 from autotrade.execution.excursion import PriceRange, excursion, seconds_between, slippage_fields
 from autotrade.execution.fills import (Direction, apply_slippage, candle_exit, entry_action,
                                        exit_action, tick_exit)
+from autotrade.risk.loss_precheck import worst_case_check
 from autotrade.risk.risk_manager import AccountSnapshot, RiskManager
 from autotrade.timeutils import IST, UTC, ensure_utc, ist_today
 
@@ -293,6 +294,14 @@ class PaperExecutor:
             self._notify("skipped", signal=signal, reason=decision.reason, at=now)
             return
         size = decision.size
+        # Worst case: would hitting this trade's stop take today past the daily loss limit?
+        check = worst_case_check(direction, fill, size.stop_loss, size.quantity,
+                                 self.realised_pnl_today, self.risk.daily_loss_limit(), self.rates,
+                                 self.settings.paper_slippage_pct)
+        if check.blocked:
+            logger.info("Skipping %s %s: %s", direction, signal.symbol, check.reason())
+            self._notify("skipped", signal=signal, reason=check.reason(), at=now)
+            return
 
         charges = order_charges(action, size.quantity, fill, self.rates)
         order = self.repos.paper_orders.insert(PaperOrder(

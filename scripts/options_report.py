@@ -1,10 +1,16 @@
-"""Options journal report (Track C) for a date range: results, breakdowns by exit
+"""Options journal report for a date range: results, breakdowns by exit
 reason / CE vs PE / hour / days to expiry, spread and slippage, estimated IV
 change, and a loss attribution estimate for every losing trade.
+--track picks the track: options_c (Track C, the default) or options_c3 (the
+EXPERIMENT without stop-loss / daily limit). --compare prints options_c and
+options_c3 side by side (trades, win rate, average win/loss, largest loss,
+worst day, expectancy, charges, net P&L, exit reasons, time in trade, MAE).
 
 Run from the project folder (PowerShell):
     .\\.venv\\Scripts\\python.exe scripts\\options_report.py                                  # today
     .\\.venv\\Scripts\\python.exe scripts\\options_report.py --from 2026-12-01 --to 2026-12-31
+    .\\.venv\\Scripts\\python.exe scripts\\options_report.py --track options_c3
+    .\\.venv\\Scripts\\python.exe scripts\\options_report.py --compare --from 2026-12-01
 It only reads MongoDB. Times are India time (IST).
 """
 
@@ -18,6 +24,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from autotrade.config import get_settings  # noqa: E402
 from autotrade.db import mongo  # noqa: E402
 from autotrade.db.repositories import Repositories  # noqa: E402
+from autotrade.db.models import OPTIONS_C3_TRACK, OPTIONS_TRACK  # noqa: E402
+from autotrade.journal.options_compare import build_comparison, format_comparison  # noqa: E402
 from autotrade.journal.options_report import build_options_report, format_options_report  # noqa: E402
 from autotrade.timeutils import ist_today  # noqa: E402
 
@@ -28,6 +36,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="first trading date YYYY-MM-DD (default: today in India)")
     parser.add_argument("--to", dest="last", type=date.fromisoformat, default=None,
                         help="last trading date YYYY-MM-DD (default: same as --from)")
+    parser.add_argument("--track", choices=[OPTIONS_TRACK, OPTIONS_C3_TRACK], default=OPTIONS_TRACK,
+                        help="options_c (default) or options_c3 (experiment without stop-loss)")
+    parser.add_argument("--compare", action="store_true",
+                        help="show options_c and options_c3 side by side")
     args = parser.parse_args(argv)
     first = args.first or ist_today()
     last = args.last or first
@@ -42,7 +54,10 @@ def main(argv: list[str] | None = None) -> int:
     client = mongo.create_client(settings)
     try:
         repos = Repositories.from_db(mongo.get_database(client, settings))
-        print(format_options_report(build_options_report(repos, first, last)))
+        if args.compare:
+            print(format_comparison(build_comparison(repos, first, last)))
+        else:
+            print(format_options_report(build_options_report(repos, first, last, args.track)))
     finally:
         client.close()
     return 0

@@ -97,19 +97,28 @@ class MarketFeed:
         self.start()
 
     def set_group(self, name: str, mode: int, exchange_type: int, tokens: list[str]) -> None:
-        """Add or change an extra subscription group (e.g. the options strikes)."""
+        """Add or change an extra subscription group (e.g. the options strikes).
+        Several groups may list the same token (options_c and options_c3 watch the
+        same strikes): a token is only unsubscribed when NO group needs it any more."""
         old_mode, old_exchange, old_tokens = self.groups.get(name, (mode, exchange_type, []))
         new_tokens = sorted(set(tokens))
         self.groups[name] = (mode, exchange_type, new_tokens)
         ws = self._ws
         if ws is None or not self.connected:
             return  # subscribed in _on_open
-        removed = sorted(set(old_tokens) - set(new_tokens)) if (old_mode, old_exchange) == (mode, exchange_type)             else list(old_tokens)
-        added = sorted(set(new_tokens) - set(old_tokens)) if (old_mode, old_exchange) == (mode, exchange_type)             else new_tokens
+        same = (old_mode, old_exchange) == (mode, exchange_type)
+        removed = sorted(set(old_tokens) - set(new_tokens)) if same else list(old_tokens)
+        removed = sorted(set(removed) - self._tokens_of_others(name, old_mode, old_exchange))
+        added = sorted(set(new_tokens) - set(old_tokens)) if same else new_tokens
         if removed:
             ws.unsubscribe(CORRELATION_ID, old_mode, [{"exchangeType": old_exchange, "tokens": removed}])
         if added:
             ws.subscribe(CORRELATION_ID, mode, [{"exchangeType": exchange_type, "tokens": added}])
+
+    def _tokens_of_others(self, name: str, mode: int, exchange_type: int) -> set[str]:
+        """Tokens that OTHER groups (same mode and segment) still need."""
+        return {t for other, (m, e, tokens) in self.groups.items()
+                if other != name and (m, e) == (mode, exchange_type) for t in tokens}
 
     @property
     def alive(self) -> bool:

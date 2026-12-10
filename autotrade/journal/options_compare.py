@@ -1,0 +1,158 @@
+"""Side-by-side comparison: options_c (with stop-loss) vs options_c3 (EXPERIMENT, no stop-loss).
+
+Both tracks trade the same NIFTY futures signals, so the difference in their
+results is mostly the effect of the stop-loss, target and daily limit.
+For each track: trades, win rate, average win / loss, largest single loss,
+worst day, expectancy, total charges, net P&L, exit reasons, average time in
+trade and MAE (the worst move against the trade while it was open).
+Every number shows its sample size; below MIN_TRADES trades per track a
+warning says the comparison is not meaningful yet.
+
+options_c3 is a PAPER experiment: never use these numbers as the basis for
+live trading rules without a separate review.
+"""
+
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass
+from datetime import date
+from typing import Any
+
+from autotrade.db.models import OPTIONS_C3_TRACK, OPTIONS_TRACK, PaperTrade
+from autotrade.journal.options_report import EXIT_LABELS, MIN_TRADES, load_trades
+from autotrade.journal.report import Group, _pct, _rs
+from autotrade.timeutils import IST
+
+COMPARED = (OPTIONS_TRACK, OPTIONS_C3_TRACK)
+SHORT_NAMES = {OPTIONS_TRACK: "options_c (SL)", OPTIONS_C3_TRACK: "options_c3 (no SL)"}
+
+
+@dataclass
+class TrackStats:
+    track: str
+    trades: list[PaperTrade]
+
+    @property
+    def group(self) -> Group:
+        g = Group()
+        for t in self.trades:
+            g.add(t)
+        return g
+
+    @property
+    def largest_loss(self) -> float | None:
+        losses = [t.net_pnl for t in self.trades if t.net_pnl < 0]
+        return min(losses) if losses else None
+
+    @property
+    def day_results(self) -> dict[date, float]:
+        days: dict[date, float] = defaultdict(float)
+        for t in self.trades:
+            days[t.exit_time.astimezone(IST).date()] += t.net_pnl
+        return dict(days)
+
+    @property
+    def worst_day(self) -> tuple[date, float] | None:
+        days = self.day_results
+        if not days:
+            return None
+        day = min(days, key=lambda d: days[d])
+        return day, round(days[day], 2)
+
+    @property
+    def exit_reasons(self) -> Counter[str]:
+        return Counter(t.exit_reason for t in self.trades)
+
+    @property
+    def avg_minutes(self) -> float | None:
+        if not self.trades:
+            return None
+        return sum((t.exit_time - t.entry_time).total_seconds() for t in self.trades) / 60 / len(self.trades)
+
+    def mae(self) -> tuple[float | None, float | None, int]:
+        """(average MAE, worst MAE, how many trades had it) in rupees."""
+        values = [t.mae_rupees for t in self.trades if t.mae_rupees is not None]
+        if not values:
+            return None, None, 0
+        return sum(values) / len(values), max(values), len(values)
+
+
+@dataclass
+class Comparison:
+    first_day: date
+    last_day: date
+    stats: dict[str, TrackStats]
+
+
+def build_comparison(repos: Any, first_day: date, last_day: date) -> Comparison:
+    return Comparison(first_day, last_day,
+                      {track: TrackStats(track, load_trades(repos, first_day, last_day, track))
+                       for track in COMPARED})
+
+
+def _cell(value: Any) -> str:
+    return "-" if value is None else str(value)
+
+
+def format_comparison(c: Comparison) -> str:
+    days = c.first_day.strftime("%d %b %Y") if c.first_day == c.last_day else \
+        f"{c.first_day:%d %b %Y} to {c.last_day:%d %b %Y}"
+    a, b = (c.stats[t] for t in COMPARED)
+    out = ["=" * 78, f"OPTIONS COMPARISON — options_c vs options_c3 — {days} (IST, paper trading)",
+           "options_c3 = EXPERIMENT: no stop-loss, no target, no daily limit, paper only.",
+           "Never use these results for live trading rules without a separate review.", "=" * 78]
+    for s in (a, b):
+        n = len(s.trades)
+        if n < MIN_TRADES:
+            out.append(f"WARNING: {SHORT_NAMES[s.track]} has only {n} closed trade(s) — fewer than "
+                       f"{MIN_TRADES}. Not statistically meaningful yet.")
+
+    rows: list[tuple[str, str, str]] = []
+
+    def row(label: str, fn: Any) -> None:
+        rows.append((label, _cell(fn(a)), _cell(fn(b))))
+
+    def worst_day(s: TrackStats) -> str | None:
+        w = s.worst_day
+        return f"{_rs(w[1])} ({w[0]:%d %b})" if w else None
+
+    def mae_avg(s: TrackStats) -> str | None:
+        avg, _, n = s.mae()
+        return f"{_rs(avg, signed=False)} (n={n})" if n else None
+
+    def mae_worst(s: TrackStats) -> str | None:
+        _, worst, n = s.mae()
+        return _rs(worst, signed=False) if n else None
+
+    row("Trades (sample size)", lambda s: s.group.trades)
+    row("Won / lost", lambda s: f"{s.group.wins} / {s.group.losses}")
+    row("Win rate", lambda s: _pct(s.group.win_rate))
+    row("Average win", lambda s: _rs(s.group.avg_win))
+    row("Average loss", lambda s: _rs(s.group.avg_loss))
+    row("Largest single loss", lambda s: _rs(s.largest_loss) if s.largest_loss is not None else None)
+    row("Worst day", worst_day)
+    row("Days traded", lambda s: len(s.day_results))
+    row("Expectancy per trade", lambda s: _rs(s.group.expectancy))
+    row("Total charges", lambda s: _rs(s.group.charges, signed=False))
+    row("NET P&L (after charges)", lambda s: _rs(s.group.net))
+    row("Avg time in trade", lambda s: f"{s.avg_minutes:.0f} min" if s.avg_minutes is not None else None)
+    row("Avg MAE (worst move against)", mae_avg)
+    row("Worst MAE", mae_worst)
+
+    reasons = sorted(set(a.exit_reasons) | set(b.exit_reasons),
+                     key=lambda r: -(a.exit_reasons[r] + b.exit_reasons[r]))
+    width = 30
+    header = f"  {'':<{width}} {SHORT_NAMES[a.track]:>20} {SHORT_NAMES[b.track]:>20}"
+    out += [header, "  " + "-" * (len(header) - 2)]
+    out += [f"  {label:<{width}} {x:>20} {y:>20}" for label, x, y in rows]
+    out.append("  EXIT REASONS (count, % of the track's trades)")
+    for reason in reasons:
+        cells = []
+        for s in (a, b):
+            n, total = s.exit_reasons[reason], len(s.trades)
+            cells.append(f"{n} ({n / total * 100:.0f}%)" if total else "0")
+        out.append(f"    {EXIT_LABELS.get(reason, reason):<{width - 2}} {cells[0]:>20} {cells[1]:>20}")
+    if not reasons:
+        out.append("    no closed trades in this period")
+    return "\n".join(out)

@@ -70,7 +70,7 @@ def test_env_example_lists_every_setting_and_no_secret_values() -> None:
     from pathlib import Path
 
     example = Path(__file__).resolve().parent.parent / ".env.example"
-    values = dict(re.findall(r"^([A-Z_]+)=(.*)$", example.read_text(encoding="utf-8"), re.M))
+    values = dict(re.findall(r"^([A-Z0-9_]+)=(.*)$", example.read_text(encoding="utf-8"), re.M))
     expected = {name.upper() for name in Settings.model_fields} - {"PAPER_CAPITAL"} | {"CAPITAL"}
     assert sorted(expected - set(values)) == []
     assert sorted(set(values) - expected) == []

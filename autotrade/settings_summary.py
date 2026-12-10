@@ -71,6 +71,7 @@ def format_settings_summary(settings: Settings, unknown_keys: list[str] | None =
     ]
     lines.append(format_alerts_line(s))
     lines += format_options_summary(s)
+    lines += format_options_c3_summary(s)
     for key in unknown_keys or []:
         lines.append(f"  WARNING: .env has '{key}', which the bot does not use (check the spelling)")
     return "\n".join(lines)
@@ -94,7 +95,8 @@ CHARGES_PAGE_HINT = ("Check Angel One's official charges page (angelone.in -> Pr
 
 def options_charges_warning(settings: Settings) -> str | None:
     """Startup warning while the options charges have not been checked by a person."""
-    if not settings.options_track_enabled or settings.options_charges_verified:
+    any_options = settings.options_track_enabled or settings.options_c3_enabled
+    if not any_options or settings.options_charges_verified:
         return None
     return ("WARNING: OPTIONS CHARGES ARE UNVERIFIED — options P&L may be off. " + CHARGES_PAGE_HINT)
 
@@ -125,4 +127,29 @@ def format_options_summary(settings: Settings) -> list[str]:
     warning = options_charges_warning(s)
     if warning:
         lines.append(f"  {warning}")
+    return lines
+
+
+def format_options_c3_summary(settings: Settings) -> list[str]:
+    """The options_c3 EXPERIMENT block (no stop-loss, no daily limit)."""
+    s = settings
+    if not s.options_c3_enabled:
+        return ["  Options C3 (EXPERIMENT): OFF (OPTIONS_C3_ENABLED=true runs the no-stop-loss paper "
+                "experiment)"]
+    lines = [
+        "  --- OPTIONS C3 — EXPERIMENT: no stop-loss, no daily limit, paper only ---",
+        f"  C3 capital         : {_rupees(s.options_c3_capital)} (separate from equity and Track C)",
+        "  C3 signals         : the same NIFTY futures signals as Track C -> ATM CALL / PUT, 1 lot, BUY-ONLY",
+        "  C3 stop / target   : NONE (no premium stop-loss, no target)",
+        "  C3 daily max loss  : NONE (the track never stops for a loss)",
+        f"  C3 exits           : opposite EMA cross, time stop {s.options_time_stop_min} minutes, "
+        f"forced exit {s.options_square_off_time:%H:%M}, manual kill switch",
+        f"  C3 entry window    : {s.options_entry_start_time:%H:%M}-{s.options_entry_end_time:%H:%M} IST; "
+        "same fills and charges as Track C",
+        "  C3 is an approved PAPER experiment; never use it for live trading rules without a review.",
+    ]
+    if not s.options_track_enabled:
+        warning = options_charges_warning(s)
+        if warning:
+            lines.append(f"  {warning}")
     return lines

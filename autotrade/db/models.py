@@ -36,7 +36,11 @@ SignalOutcome = Literal["PENDING", "ENTERED", "SKIPPED"]
 # have no "track" field and count as equity.
 EQUITY_TRACK = "equity_a"
 OPTIONS_TRACK = "options_c"
-Track = Literal["equity_a", "options_c"]
+# EXPERIMENT (paper only): same signals as options_c but NO stop-loss, NO target and
+# NO daily loss limit. Never use its results as the basis for live trading rules.
+OPTIONS_C3_TRACK = "options_c3"
+OPTIONS_TRACKS = (OPTIONS_TRACK, OPTIONS_C3_TRACK)
+Track = Literal["equity_a", "options_c", "options_c3"]
 
 
 def track_query(track: str | None) -> dict[str, Any]:
@@ -44,7 +48,8 @@ def track_query(track: str | None) -> dict[str, Any]:
     if track is None:
         return {}
     if track == EQUITY_TRACK:
-        return {"track": {"$ne": OPTIONS_TRACK}}  # also matches old records without the field
+        # Everything that is not an options track; also matches old records without the field.
+        return {"track": {"$nin": list(OPTIONS_TRACKS)}}
     return {"track": track}
 
 

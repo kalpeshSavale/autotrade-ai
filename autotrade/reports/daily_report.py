@@ -10,14 +10,16 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from autotrade.db.models import EQUITY_TRACK, OPTIONS_TRACK, PaperTrade, Position
+from autotrade.db.models import EQUITY_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, PaperTrade, Position
 from autotrade.db.repositories import Repositories
 from autotrade.engine.market_hours import ist_clock, ist_datetime
 
 
-TRACK_TITLES = {EQUITY_TRACK: "EQUITY (Track A)", OPTIONS_TRACK: "NIFTY OPTIONS (Track C)"}
+TRACK_TITLES = {EQUITY_TRACK: "EQUITY (Track A)", OPTIONS_TRACK: "NIFTY OPTIONS (Track C)",
+                OPTIONS_C3_TRACK: "NIFTY OPTIONS C3 (EXPERIMENT: no stop-loss, no daily limit, paper only)"}
 # Console-line events are saved as "<prefix>.skipped" in audit_log.
-SKIPPED_EVENT = {EQUITY_TRACK: "engine.skipped", OPTIONS_TRACK: "options.skipped"}
+SKIPPED_EVENT = {EQUITY_TRACK: "engine.skipped", OPTIONS_TRACK: "options.skipped",
+                 OPTIONS_C3_TRACK: "options_c3.skipped"}
 
 
 class DailyReport(BaseModel):
@@ -62,7 +64,12 @@ def build_daily_report(repos: Repositories, day: date, track: str = EQUITY_TRACK
 def format_all_tracks(repos: Repositories, day: date, include_options: bool = True) -> str:
     """One report per track, each with its own totals (capital is separate)."""
     tracks = [EQUITY_TRACK] + ([OPTIONS_TRACK] if include_options else [])
-    return "\n\n".join(format_daily_report(build_daily_report(repos, day, t)) for t in tracks)
+    reports = [build_daily_report(repos, day, t) for t in tracks]
+    if include_options:  # the options_c3 experiment only when it did something that day
+        c3 = build_daily_report(repos, day, OPTIONS_C3_TRACK)
+        if c3.trades or c3.entries or c3.still_open:
+            reports.append(c3)
+    return "\n\n".join(format_daily_report(r) for r in reports)
 
 
 def _money(value: float, signed: bool = True) -> str:

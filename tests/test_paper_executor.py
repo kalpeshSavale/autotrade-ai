@@ -242,11 +242,14 @@ def test_quantity_zero_trade_skipped(ex, repos) -> None:
 
 
 def test_auto_kill_switch_squares_off_and_blocks(repos) -> None:
-    ex = make_executor(repos, daily_loss_limit_pct=0.1)  # limit Rs 100
+    # Limit Rs 300: the entry's worst case (stop 0.6 x 333 = Rs 199.80 + charges + slippage,
+    # about Rs 280) is inside it, so the pre-entry check lets the trade in.
+    ex = make_executor(repos, daily_loss_limit_pct=0.3)
     open_long_at_100(ex)
-    # Closes at 99.6 (above SL 99.4): unrealised = -0.4 x 333 = -133.2 -> switch fires.
-    closed = ex.on_candle(candle("SBIN", 10, 10, 100, 100.1, 99.5, 99.6))
-    assert [(t.exit_reason, t.exit_price) for t in closed] == [("KILL_SWITCH", 99.6)]
+    # Gaps down to open at 99.0: unrealised = -1.0 x 333 = -333 -> the switch fires at the open,
+    # before the stop-loss is looked at.
+    closed = ex.on_candle(candle("SBIN", 10, 10, 99.0, 99.2, 98.9, 99.1))
+    assert [(t.exit_reason, t.exit_price) for t in closed] == [("KILL_SWITCH", 99.0)]
 
     ex.submit_signal(signal("TCS", 10, 10))
     ex.on_candle(candle("TCS", 10, 15, 100, 100.5, 99.8, 100))

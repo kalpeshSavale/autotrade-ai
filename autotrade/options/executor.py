@@ -11,9 +11,13 @@ The lock (each rule raises OptionsOrderLockError if broken):
 * At most 1 open options position at a time.
 * EXECUTION_MODE must be "paper".
 
-Every fill is saved with track="options_c": the planned price (LTP at that
+Every fill is saved with the executor's track label ("options_c", or
+"options_c3" for the no-stop-loss experiment): the planned price (LTP at that
 moment), the actual simulated fill (best ask/bid, or LTP +/- slippage), and
 the slippage between them.
+
+use_stops=False (options_c3 only): positions get NO premium stop-loss and NO
+target (stop_loss / target are None). The order lock is exactly the same.
 """
 
 from __future__ import annotations
@@ -26,7 +30,7 @@ from pydantic import BaseModel, Field
 
 from autotrade.config import ALLOWED_EXECUTION_MODE, Settings
 from autotrade.db.guard import DatabaseUnavailable
-from autotrade.db.models import OPTIONS_TRACK, PaperOrder, PaperTrade, Position, Signal
+from autotrade.db.models import OPTIONS_TRACK, OPTIONS_TRACKS, PaperOrder, PaperTrade, Position, Signal
 from autotrade.db.repositories import Repositories
 from autotrade.errors import LiveTradingDisabledError
 from autotrade.execution.costs import ChargeBreakdown, ChargeRates, order_charges
@@ -66,8 +70,8 @@ class OptionPosition(BaseModel):
     entry_time: datetime
     entry_price: float
     planned_entry_price: float
-    stop_loss: float  # premium
-    target: float  # premium
+    stop_loss: float | None  # premium; None = no stop-loss (options_c3 experiment)
+    target: float | None  # premium; None = no target (options_c3 experiment)
     signal_id: str | None
     entry_order_id: str
     entry_charges: ChargeBreakdown
@@ -95,11 +99,16 @@ class OptionPosition(BaseModel):
 class OptionsPaperExecutor:
     mode = "paper"
 
-    def __init__(self, settings: Settings, repos: Repositories) -> None:
+    def __init__(self, settings: Settings, repos: Repositories, track: str = OPTIONS_TRACK,
+                 use_stops: bool = True) -> None:
         if settings.execution_mode != ALLOWED_EXECUTION_MODE:
             raise LiveTradingDisabledError("OptionsPaperExecutor only runs in paper mode.")
+        if track not in OPTIONS_TRACKS:
+            raise ValueError(f"unknown options track {track!r}")
         self.settings = settings
         self.repos = repos
+        self.track = track  # saved on every order, trade and position
+        self.use_stops = use_stops
         self.rates = options_charge_rates(settings)
         self.position: OptionPosition | None = None
         self.trades_today = 0
@@ -124,9 +133,7 @@ class OptionsPaperExecutor:
             raise ValueError("lot size and prices must be positive")
         at = ensure_utc(at)
         quantity = contract.lot_size * LOTS_PER_TRADE
-        stop_gap = self.settings.options_sl_rupees / quantity
-        stop_loss = round(max(fill_price - stop_gap, 0.05), 2)
-        target = round(fill_price + self.settings.options_target_multiple * stop_gap, 2)
+        stop_loss, target = self.stop_and_target(fill_price, quantity)
         charges = order_charges("BUY", quantity, fill_price, self.rates)
         order = self._record("BUY_TO_OPEN", contract, quantity, planned_price, fill_price, at,
                              charges, signal.signal_id if signal else None, "signal", fill_source)
@@ -165,11 +172,12 @@ class OptionsPaperExecutor:
             symbol=pos.contract.trading_symbol, direction="LONG", quantity=pos.quantity,
             entry_order_id=pos.entry_order_id, exit_order_id=order.paper_order_id,
             signal_id=pos.signal_id, entry_time=pos.entry_time, entry_price=pos.entry_price,
-            exit_time=at, exit_price=fill_price, exit_reason=reason, stop_loss=pos.stop_loss,
-            target=pos.target, gross_pnl=gross, charges=charges_total,
+            exit_time=at, exit_price=fill_price, exit_reason=reason,
+            # options_c3 has no stop/target: saved as 0 (PaperTrade needs a number); see details.
+            stop_loss=pos.stop_loss or 0.0, target=pos.target or 0.0, gross_pnl=gross, charges=charges_total,
             charges_breakdown=all_charges.rounded(), net_pnl=round(gross - charges_total, 2),
-            track=OPTIONS_TRACK, details={
-                **self._contract_details(pos.contract), "entry": pos.entry_snapshot,
+            track=self.track, details={
+                **self._contract_details(pos.contract), "stops": self.use_stops, "entry": pos.entry_snapshot,
                 "exit": dict(exit_snapshot or {}),
                 **trade_moves(pos.entry_snapshot, exit_snapshot or {})},
             run_id=self.run_id, strategy_version_id=pos.strategy_version_id,
@@ -185,6 +193,15 @@ class OptionsPaperExecutor:
         self._save_position(status="CLOSED", realized=trade.net_pnl)
         self.position = None
         return trade
+
+    def stop_and_target(self, fill_price: float, quantity: int) -> tuple[float | None, float | None]:
+        """Premium stop-loss and target for an entry at fill_price (None, None without stops)."""
+        if not self.use_stops:
+            return None, None
+        stop_gap = self.settings.options_sl_rupees / quantity
+        stop_loss = round(max(fill_price - stop_gap, 0.05), 2)
+        target = round(fill_price + self.settings.options_target_multiple * stop_gap, 2)
+        return stop_loss, target
 
     # ------------------------------------------------------------ state
 
@@ -208,9 +225,9 @@ class OptionsPaperExecutor:
         start = datetime.combine(today, time(0, 0), IST).astimezone(UTC)
         end = start + timedelta(days=1)
         try:
-            self.trades_today = self.repos.paper_orders.count_entries_between(start, end, track=OPTIONS_TRACK)
+            self.trades_today = self.repos.paper_orders.count_entries_between(start, end, track=self.track)
             trades = self.repos.paper_trades.find_between(start, end - timedelta(microseconds=1),
-                                                          track=OPTIONS_TRACK)
+                                                          track=self.track)
         except DatabaseUnavailable:
             logger.warning("Options track: could not reload today's counters (MongoDB unavailable)")
             return
@@ -247,14 +264,15 @@ class OptionsPaperExecutor:
             quantity=quantity, status="FILLED", signal_id=signal_id,
             purpose="ENTRY" if action == "BUY_TO_OPEN" else "EXIT", reason=reason,
             reference_price=planned, fill_price=fill, filled_at=at, charges=round(charges.total, 2),
-            track=OPTIONS_TRACK, slippage=round(fill - planned, 2),
+            track=self.track, slippage=round(fill - planned, 2),
             details={**self._contract_details(contract), "action": action, "fill_source": fill_source,
                      "planned_price": planned, "charges_breakdown": charges.rounded()},
         )
         self.repos.paper_orders.insert(order)
-        self.repos.audit_log.log("options_paper_fill", action=action, symbol=contract.trading_symbol,
+        self.repos.audit_log.log("options_paper_fill", track=self.track, action=action,
+                                 symbol=contract.trading_symbol,
                                  quantity=quantity, planned=planned, fill=fill, reason=reason)
-        logger.info("OPTIONS PAPER %s %s x%d planned %.2f fill %.2f (%s)", action,
+        logger.info("OPTIONS PAPER [%s] %s %s x%d planned %.2f fill %.2f (%s)", self.track, action,
                     contract.trading_symbol, quantity, planned, fill, fill_source)
         return order
 
@@ -265,7 +283,7 @@ class OptionsPaperExecutor:
             symbol=pos.contract.trading_symbol, quantity=pos.quantity if status == "OPEN" else 0,
             avg_price=pos.entry_price, stop_loss=pos.stop_loss, target=pos.target,
             last_price=pos.last_price, signal_id=pos.signal_id, entry_order_id=pos.entry_order_id,
-            realized_pnl=realized, status=status, opened_at=pos.entry_time, track=OPTIONS_TRACK,
+            realized_pnl=realized, status=status, opened_at=pos.entry_time, track=self.track,
             details={**self._contract_details(pos.contract), "contract": pos.contract.model_dump(mode="json"),
                      "planned_entry_price": pos.planned_entry_price,
                      "strategy_version_id": pos.strategy_version_id,

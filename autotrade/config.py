@@ -35,6 +35,7 @@ OPTIONS_FIELDS = (
     "options_brokerage_per_order", "options_stt_sell_pct", "options_exchange_txn_pct",
     "options_sebi_fee_per_crore", "options_stamp_duty_buy_pct", "options_gst_pct",
     "options_charges_verified", "options_risk_free_rate_pct",
+    "options_c3_enabled", "options_c3_capital",
 )
 
 # Telegram alerts (optional). A blank value means "not set".
@@ -155,6 +156,14 @@ class Settings(BaseSettings):
     options_charges_verified: bool = False
     # Journal only (estimated implied volatility); never used for trading decisions.
     options_risk_free_rate_pct: float = Field(default=6.5, ge=0, le=25)
+
+    # --- EXPERIMENTAL OPTIONS PAPER TRACK "options_c3" (owner-approved experiment) ---
+    # Same signals, entry window, 1 lot, fills and charges as options_c, but NO premium
+    # stop-loss, NO target and NO daily loss limit. Exits: opposite EMA cross, time
+    # stop (OPTIONS_TIME_STOP_MIN), forced exit at OPTIONS_SQUARE_OFF_TIME, kill switch.
+    # PAPER ONLY. Its results must never be used for live trading rules without a review.
+    options_c3_enabled: bool = False
+    options_c3_capital: float = Field(default=200_000.0, gt=0)  # rupees, its own paper capital
 
     @model_validator(mode="after")
     def _check_time_order(self) -> "Settings":

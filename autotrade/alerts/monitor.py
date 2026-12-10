@@ -6,7 +6,8 @@ Two parts:
   internet calls), so it is instant. It looks at:
     - the price feed (down or silent for more than 2 minutes in market hours),
     - the kill switches (manual, equity daily loss, options daily loss),
-    - the options track being switched off for the day,
+    - the options track being switched off for the day (options_c and the
+      options_c3 experiment, each separately),
     - symbols whose warm-up still fails after several background retries.
 * `LoopWatchdog` runs in its own thread. If the main loop has not called
   `beat()` for more than 2 minutes, it sends "main loop stuck" (and
@@ -22,7 +23,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from autotrade.alerts.manager import AlertManager
-from autotrade.db.models import EQUITY_TRACK, OPTIONS_TRACK
+from autotrade.db.models import EQUITY_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK
 from autotrade.engine.market_hours import market_close_at, market_open_at
 from autotrade.timeutils import ensure_utc, utc_now
 
@@ -41,10 +42,13 @@ class AlertMonitor:
         live: Any,
         options: Any = None,
         watchdog: "LoopWatchdog | None" = None,
+        options_c3: Any = None,
     ) -> None:
         self.alerts = alerts
         self.live = live  # LiveSession
         self.options = options  # IsolatedTrack (or None)
+        self.options_c3 = options_c3  # IsolatedTrack of the no-stop-loss experiment (or None)
+        self._c3_disabled_seen = False
         self.watchdog = watchdog
         self._feed_bad_since: datetime | None = None
         self._manual_on = False
@@ -73,6 +77,9 @@ class AlertMonitor:
         track = getattr(self.options, "track", None)
         if track is not None:
             pnl[OPTIONS_TRACK] = float(track.executor.realised_pnl_today)
+        c3 = getattr(self.options_c3, "track", None)
+        if c3 is not None:
+            pnl[OPTIONS_C3_TRACK] = float(c3.executor.realised_pnl_today)
         return pnl
 
     def _check_feed(self, now: datetime) -> None:
@@ -114,6 +121,10 @@ class AlertMonitor:
         self._equity_loss_on = equity_loss
 
     def _check_options(self, now: datetime) -> None:
+        c3_disabled = getattr(self.options_c3, "disabled_reason", None)
+        if c3_disabled and not self._c3_disabled_seen:  # options_c3 has no daily limit to watch
+            self._c3_disabled_seen = True
+            self.alerts.options_disabled(c3_disabled, OPTIONS_C3_TRACK)
         if self.options is None:
             return
         track = getattr(self.options, "track", None)

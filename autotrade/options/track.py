@@ -19,8 +19,15 @@ How a trade happens:
      Exits fill at the best BID if available, else LTP - slippage.
 
 Risk: entries only 09:30-14:00 IST; max 1 open position; exactly 1 lot; daily
-max loss (after charges) stops the track for the day; no entries while
+max loss (after charges) stops the track for the day; a new entry is skipped
+if hitting its stop could take today's loss past the daily max loss (the
+pre-entry worst-case check, see risk/loss_precheck.py); no entries while
 MongoDB is down; no trade is ever forced.
+
+The SAME class also runs the options_c3 EXPERIMENT (see options/profiles.py):
+same signals, window, lot, fills and charges, but NO stop-loss, NO target and
+NO daily max loss. Its exits are only OPPOSITE_CROSS, TIME_STOP, SQUARE_OFF
+and KILL_SWITCH. Every record it writes carries track="options_c3".
 
 This class never talks to the broker's order system. It only receives
 websocket messages and the time, and uses the read-only gateway for an
@@ -40,7 +47,7 @@ from autotrade.config import Settings
 from autotrade.data.candle_aggregator import CandleAggregator, QuoteTick
 from autotrade.data.candles import CANDLE_COLUMNS
 from autotrade.db.guard import DatabaseUnavailable
-from autotrade.db.models import OPTIONS_TRACK, Candle, Signal
+from autotrade.db.models import Candle, Signal
 from autotrade.db.repositories import Repositories
 from autotrade.engine.diagnostics import BatchDiagnostics
 from autotrade.engine.market_hours import ist_clock
@@ -48,9 +55,11 @@ from autotrade.engine.reporter import EventReporter, rupees
 from autotrade.execution.costs import ChargeBreakdown
 from autotrade.journal.recorder import TradeJournal
 from autotrade.options.contracts import OptionContract, OptionsUniverse, OptionType
-from autotrade.options.executor import OptionPosition, OptionsPaperExecutor
+from autotrade.options.executor import LOTS_PER_TRADE, OptionPosition, OptionsPaperExecutor
+from autotrade.options.profiles import EXPERIMENT_NOTE, OPTIONS_C, OptionsProfile
 from autotrade.options.quotes import Quote, parse_message
 from autotrade.options.snapshot import market_snapshot, signal_snapshot
+from autotrade.risk.loss_precheck import worst_case_check
 from autotrade.risk.risk_manager import RiskManager
 from autotrade.strategy.ema_vwap_rsi import EmaVwapRsiConfig, EmaVwapRsiStrategy
 from autotrade.timeutils import IST, ensure_utc, ist_today
@@ -59,8 +68,8 @@ logger = logging.getLogger(__name__)
 
 NSE_CM, NSE_FO = 1, 2  # websocket exchange segments
 QUOTE_MODE, SNAP_QUOTE_MODE = 2, 3
-STRATEGY_NAME = "ema_vwap_rsi_options"
-DAILY_STOP_KEY = "options_daily_stop"
+STRATEGY_NAME = OPTIONS_C.strategy_name
+DAILY_STOP_KEY = OPTIONS_C.daily_stop_key
 SPOT_MAX_AGE = timedelta(seconds=60)
 PENDING_ENTRY_TIMEOUT = timedelta(minutes=3)
 PENDING_EXIT_WAIT = timedelta(seconds=20)  # then use the last known quote
@@ -84,8 +93,6 @@ def options_strategy(settings: Settings) -> EmaVwapRsiStrategy:
 
 
 class OptionsTrack:
-    name = OPTIONS_TRACK
-
     def __init__(
         self,
         settings: Settings,
@@ -95,7 +102,13 @@ class OptionsTrack:
         feed: Any = None,  # MarketFeed (set_group) or None in tests
         spot_fallback: Callable[[], float | None] | None = None,  # read-only LTP of the index
         started_at: datetime | None = None,
+        profile: OptionsProfile = OPTIONS_C,
     ) -> None:
+        self.profile = profile
+        self.name = profile.track  # "options_c" or "options_c3"
+        self.tag = profile.tag  # console prefix, e.g. "OPTIONS-C3"
+        self.capital = profile.capital(settings)
+        self.daily_max_loss = profile.daily_max_loss(settings)  # None = no daily limit
         self.settings = settings
         self.repos = repos
         self.universe = universe
@@ -103,7 +116,8 @@ class OptionsTrack:
         self.feed = feed
         self.spot_fallback = spot_fallback
         self.strategy = options_strategy(settings)
-        self.executor = OptionsPaperExecutor(settings, repos)
+        self.executor = OptionsPaperExecutor(settings, repos, track=profile.track,
+                                             use_stops=profile.use_stops)
         self.risk = RiskManager(settings, repos.system_state, None, db_status=getattr(repos, "guard", None))
         self.future_symbol = universe.future.trading_symbol
         self.aggregator = CandleAggregator(started_at=started_at or datetime.now(IST))
@@ -128,11 +142,12 @@ class OptionsTrack:
         """Restart safety: today's options P&L/entries, a held position, the daily stop."""
         now = ensure_utc(now)
         self.executor.load_today(now)
-        state = self._get_state(DAILY_STOP_KEY)
-        if isinstance(state, dict) and state.get("trade_date") == ist_today(now).isoformat():
-            self.stopped_reason = f"daily max loss reached earlier today ({state.get('reason', '')})"
+        if self.daily_max_loss is not None:
+            state = self._get_state(self.profile.daily_stop_key)
+            if isinstance(state, dict) and state.get("trade_date") == ist_today(now).isoformat():
+                self.stopped_reason = f"daily max loss reached earlier today ({state.get('reason', '')})"
         try:
-            open_positions = self.repos.positions.find_open(track=OPTIONS_TRACK)
+            open_positions = self.repos.positions.find_open(track=self.name)
         except DatabaseUnavailable:
             open_positions = []
         for p in open_positions:
@@ -140,7 +155,8 @@ class OptionsTrack:
             self.executor.restore(OptionPosition(
                 contract=contract, quantity=p.quantity, entry_time=p.opened_at, entry_price=p.avg_price,
                 planned_entry_price=float(p.details.get("planned_entry_price", p.avg_price)),
-                stop_loss=float(p.stop_loss or 0.05), target=float(p.target or p.avg_price),
+                stop_loss=float(p.stop_loss or 0.05) if self.profile.use_stops else None,
+                target=float(p.target or p.avg_price) if self.profile.use_stops else None,
                 signal_id=p.signal_id, entry_order_id=p.entry_order_id or "",
                 entry_charges=ChargeBreakdown(**p.details.get("entry_charges", {})),
                 last_price=float(p.last_price or p.avg_price),
@@ -151,11 +167,12 @@ class OptionsTrack:
                 self._close(p.last_price or p.avg_price, p.last_price or p.avg_price, now,
                             "STALE_PREVIOUS_DAY", "last known price")
             else:
-                self.reporter.info(f"OPTIONS restart: reloaded open paper position {contract.trading_symbol} "
+                self.reporter.info(f"{self.tag} restart: reloaded open paper position {contract.trading_symbol} "
                                    f"x{p.quantity} @ {p.avg_price:.2f}")
             break  # at most one
+        extra = f" — {EXPERIMENT_NOTE}" if self.profile.experiment else ""
         self.reporter.info(
-            f"OPTIONS track ready: signals from {self.future_symbol}; options expiry "
+            f"{self.tag} track ready{extra}: signals from {self.future_symbol}; options expiry "
             f"{self.universe.expiry:%d %b %Y}; lot size {self.universe.lot_size}; "
             f"strike step {self.universe.strike_step:g}")
 
@@ -169,8 +186,9 @@ class OptionsTrack:
         """Futures + index (QUOTE) now; strikes once the spot price is known."""
         if self.feed is None:
             return
-        self.feed.set_group("options_futures", QUOTE_MODE, NSE_FO, [self.universe.future.token])
-        self.feed.set_group("options_index", QUOTE_MODE, NSE_CM, [self.universe.index.token])
+        prefix = self.profile.feed_prefix
+        self.feed.set_group(f"{prefix}_futures", QUOTE_MODE, NSE_FO, [self.universe.future.token])
+        self.feed.set_group(f"{prefix}_index", QUOTE_MODE, NSE_CM, [self.universe.index.token])
         self._refresh_strikes(force=True)
 
     # ------------------------------------------------------------ live data
@@ -223,17 +241,17 @@ class OptionsTrack:
         self.history = self._tidy(pd.concat([self.history, row], ignore_index=True)
                                   if not self.history.empty else row)
         if partial:
-            self.reporter.info(f"OPTIONS {ist_clock(end)} — {self.future_symbol} candle incomplete "
+            self.reporter.info(f"{self.tag} {ist_clock(end)} — {self.future_symbol} candle incomplete "
                                f"(started mid-candle); no signal from it")
             return
         signal, flags = self.strategy.evaluate_latest(self.future_symbol, self.history, now=end)
         diag = BatchDiagnostics()
         diag.add(flags)
         self.reporter.emit("candle_batch",
-                           f"OPTIONS {ist_clock(end)} — {self.future_symbol} close {candle.close:.2f}, "
+                           f"{self.tag} {ist_clock(end)} — {self.future_symbol} close {candle.close:.2f}, "
                            f"{'signal ' + signal.side if signal else 'no signal'}{diag.text()}"
                            f"{self._status_suffix()}", conditions=diag.as_dict())
-        self.journal.batch(OPTIONS_TRACK, end, 1, diag, 1 if signal else 0)
+        self.journal.batch(self.name, end, 1, diag, 1 if signal else 0)
 
         # Opposite EMA cross closes the held option (at the next option tick).
         pos = self.executor.position
@@ -246,14 +264,14 @@ class OptionsTrack:
             return
         option_type: OptionType = "CE" if signal.side == "LONG" else "PE"
         signal = self.journal.stamp(signal.model_copy(update={
-            "strategy": STRATEGY_NAME, "details": self._signal_snapshot(signal, end, option_type)}),
-            OPTIONS_TRACK)
+            "strategy": self.profile.strategy_name,
+            "details": self._signal_snapshot(signal, end, option_type)}), self.name)
         self.signals_today += 1
         try:
             self.repos.signals.insert(signal)
         except DatabaseUnavailable:
             pass
-        self.reporter.emit("signal", f"OPTIONS {ist_clock(signal.timestamp)}   SIGNAL   {signal.side} "
+        self.reporter.emit("signal", f"{self.tag} {ist_clock(signal.timestamp)}   SIGNAL   {signal.side} "
                                      f"{self.future_symbol} -> buy ATM {'CALL' if option_type == 'CE' else 'PUT'}"
                                      f" — {signal.reason}", signal_id=signal.signal_id, side=signal.side)
         reason = self._entry_block_reason(end, check_window=False)
@@ -282,8 +300,8 @@ class OptionsTrack:
         if check_window and not (s.options_entry_start_time <= t <= s.options_entry_end_time):
             return (f"outside options entry window {s.options_entry_start_time:%H:%M}-"
                     f"{s.options_entry_end_time:%H:%M} IST (now {t:%H:%M})")
-        if self.executor.daily_pnl() <= -s.options_daily_max_loss:
-            return f"options daily max loss {rupees(s.options_daily_max_loss)} reached"
+        if self.daily_max_loss is not None and self.executor.daily_pnl() <= -self.daily_max_loss:
+            return f"options daily max loss {rupees(self.daily_max_loss)} reached"
         return None
 
     def _spot_price(self, now: datetime) -> float | None:
@@ -329,9 +347,13 @@ class OptionsTrack:
             fill = round(planned * (1 + self.settings.options_slippage_pct / 100), 2)
             source = f"LTP + {self.settings.options_slippage_pct:g}% slippage"
         cost = fill * contract.lot_size
-        if cost > self.settings.options_capital:
+        if cost > self.capital:
             self._skip(pending.signal, f"1 lot of {contract.trading_symbol} costs {rupees(cost)}, more "
-                                       f"than options capital {rupees(self.settings.options_capital)}", now)
+                                       f"than options capital {rupees(self.capital)}", now)
+            return
+        precheck = self._worst_case_reason(fill, contract.lot_size * LOTS_PER_TRADE)
+        if precheck is not None:
+            self._skip(pending.signal, precheck, now)
             return
         at = ensure_utc(q.timestamp)
         self.pending_entry = None
@@ -339,21 +361,33 @@ class OptionsTrack:
             contract, planned, fill, at, pending.signal, source,
             entry_snapshot=self._fill_snapshot(contract, at, planned, fill, q, spot=pending.spot))
         self.journal.entered(pending.signal, at, pos.entry_order_id, contract.trading_symbol)
+        time_stop = ist_clock(at + timedelta(minutes=self.settings.options_time_stop_min))
+        stops = (f"stop {pos.stop_loss:.2f}, target {pos.target:.2f}"
+                 if pos.stop_loss is not None and pos.target is not None
+                 else f"NO stop-loss, NO target ({EXPERIMENT_NOTE})")
         self.reporter.emit("entry", (
-            f"OPTIONS {ist_clock(at)}   ENTRY    PAPER BUY {contract.trading_symbol} x{pos.quantity} "
+            f"{self.tag} {ist_clock(at)}   ENTRY    PAPER BUY {contract.trading_symbol} x{pos.quantity} "
             f"(1 lot) @ {fill:.2f} [{source}; planned {planned:.2f}, slippage {fill - planned:+.2f}] "
-            f"spot {pending.spot:.2f} -> ATM {contract.strike:g} | stop {pos.stop_loss:.2f}, "
-            f"target {pos.target:.2f}, time stop {ist_clock(at + timedelta(minutes=self.settings.options_time_stop_min))}"),
+            f"spot {pending.spot:.2f} -> ATM {contract.strike:g} | {stops}, time stop {time_stop}"),
             symbol=contract.trading_symbol, planned=planned, fill=fill, price=fill,
             direction="BUY", quantity=pos.quantity, stop_loss=pos.stop_loss, target=pos.target,
             at=at, note=f"Spot {pending.spot:.2f} -> ATM {contract.strike:g} {contract.option_type} "
-                        f"(1 lot); time stop {ist_clock(at + timedelta(minutes=self.settings.options_time_stop_min))}")
+                        f"(1 lot); time stop {time_stop}")
+
+    def _worst_case_reason(self, fill: float, quantity: int) -> str | None:
+        """Pre-entry worst-case daily loss check; None = OK. Skipped without a stop or a limit."""
+        stop, _ = self.executor.stop_and_target(fill, quantity)
+        if stop is None or self.daily_max_loss is None:
+            return None
+        check = worst_case_check("LONG", fill, stop, quantity, self.executor.realised_pnl_today,
+                                 self.daily_max_loss, self.executor.rates, self.settings.options_slippage_pct)
+        return check.reason() if check.blocked else None
 
     def _skip(self, signal: Signal, reason: str, at: datetime) -> None:
         if self.pending_entry is not None and self.pending_entry.signal.signal_id == signal.signal_id:
             self.pending_entry = None
         self.journal.skipped(signal, reason, at)
-        self.reporter.emit("skipped", f"OPTIONS {ist_clock(at)}   SKIPPED  {signal.side} -> "
+        self.reporter.emit("skipped", f"{self.tag} {ist_clock(at)}   SKIPPED  {signal.side} -> "
                                       f"{'CALL' if signal.side == 'LONG' else 'PUT'} — {reason}",
                            signal_id=signal.signal_id, reason=reason)
 
@@ -364,14 +398,15 @@ class OptionsTrack:
     # ------------------------------------------------------------ exits
 
     def _check_exits(self, q: Quote, at: datetime) -> None:
-        """Every tick of the held option. First rule that fires wins."""
+        """Every tick of the held option. First rule that fires wins.
+        options_c3 has no stop-loss, target or daily loss rule (they are None)."""
         pos = self.executor.position
         assert pos is not None
         s = self.settings
         reason = None
-        if q.ltp <= pos.stop_loss:
+        if pos.stop_loss is not None and q.ltp <= pos.stop_loss:
             reason = "STOP_LOSS"
-        elif q.ltp >= pos.target:
+        elif pos.target is not None and q.ltp >= pos.target:
             reason = "TARGET"
         elif at >= ensure_utc(pos.entry_time) + timedelta(minutes=s.options_time_stop_min):
             reason = "TIME_STOP"
@@ -379,7 +414,7 @@ class OptionsTrack:
             reason = "SQUARE_OFF"
         elif self.pending_exit is not None:
             reason = self.pending_exit[0]
-        elif self.executor.daily_pnl() <= -s.options_daily_max_loss:
+        elif self.daily_max_loss is not None and self.executor.daily_pnl() <= -self.daily_max_loss:
             reason = "DAILY_LOSS"
         if reason is not None:
             self._exit_with_quote(q, at, reason)
@@ -394,7 +429,7 @@ class OptionsTrack:
             self._request_exit("TIME_STOP", now)
         if now.astimezone(IST).time() >= s.options_square_off_time:
             self._request_exit("SQUARE_OFF", now)
-        if self.executor.daily_pnl() <= -s.options_daily_max_loss:
+        if self.daily_max_loss is not None and self.executor.daily_pnl() <= -self.daily_max_loss:
             self._request_exit("DAILY_LOSS", now)
         if self.pending_exit is None:
             return
@@ -405,6 +440,12 @@ class OptionsTrack:
             self._exit_with_quote(q, now, reason)
         elif q is None and now - since >= PENDING_EXIT_WAIT:
             self._close(pos.last_price, pos.last_price, now, reason, "last known price (no option quote)")
+
+    def close_now(self, at: datetime, reason: str) -> None:
+        """Close the held option at its last known price (used when the track is switched off)."""
+        pos = self.executor.position
+        if pos is not None:
+            self._close(pos.last_price, pos.last_price, ensure_utc(at), reason, "last known price")
 
     def _request_exit(self, reason: str, at: datetime) -> None:
         if self.executor.position is not None and self.pending_exit is None:
@@ -428,14 +469,16 @@ class OptionsTrack:
             exit_snapshot=self._fill_snapshot(pos.contract, at, planned, fill, q))
         self.pending_exit = None
         self.reporter.emit("exit", (
-            f"OPTIONS {ist_clock(at)}   EXIT     PAPER SELL {trade.symbol} {reason} @ {fill:.2f} "
+            f"{self.tag} {ist_clock(at)}   EXIT     PAPER SELL {trade.symbol} {reason} @ {fill:.2f} "
             f"[{source}; planned {planned:.2f}] — gross {rupees(trade.gross_pnl, True)}, charges "
             f"{rupees(trade.charges)}, net {rupees(trade.net_pnl, True)} | options P&L today "
             f"{rupees(self.executor.realised_pnl_today, True)}"), symbol=trade.symbol, reason=reason,
             net_pnl=trade.net_pnl, price=fill, quantity=trade.quantity, gross_pnl=trade.gross_pnl,
             charges=trade.charges, at=at)
         self._refresh_strikes()
-        if reason == "DAILY_LOSS" or self.executor.realised_pnl_today <= -self.settings.options_daily_max_loss:
+        if self.daily_max_loss is None:
+            return  # options_c3: no daily limit
+        if reason == "DAILY_LOSS" or self.executor.realised_pnl_today <= -self.daily_max_loss:
             self._stop_for_day(f"loss {rupees(self.executor.realised_pnl_today, True)} after charges", at)
 
     def _stop_for_day(self, reason: str, at: datetime) -> None:
@@ -444,11 +487,11 @@ class OptionsTrack:
         self.stopped_reason = reason
         self._drop_pending("options daily max loss reached")
         try:
-            self.repos.system_state.set(DAILY_STOP_KEY, {"trade_date": ist_today(at).isoformat(),
+            self.repos.system_state.set(self.profile.daily_stop_key, {"trade_date": ist_today(at).isoformat(),
                                                          "reason": reason})
         except DatabaseUnavailable:
             pass
-        self.reporter.warning(f"OPTIONS daily max loss {rupees(self.settings.options_daily_max_loss)} "
+        self.reporter.warning(f"{self.tag} daily max loss {rupees(self.daily_max_loss or 0)} "
                               f"reached ({reason}): options track stopped for today. Equity is not affected.")
 
     # ------------------------------------------------------------ journal snapshots (observation only)
@@ -491,8 +534,8 @@ class OptionsTrack:
             tokens.append(held)
         self.subscribed_atm, self.subscribed_tokens = atm, sorted(tokens)
         if self.feed is not None:
-            self.feed.set_group("options_strikes", SNAP_QUOTE_MODE, NSE_FO, self.subscribed_tokens)
-        logger.info("Options strikes: ATM %g, %d tokens", atm, len(tokens))
+            self.feed.set_group(f"{self.profile.feed_prefix}_strikes", SNAP_QUOTE_MODE, NSE_FO, self.subscribed_tokens)
+        logger.info("%s strikes: ATM %g, %d tokens", self.tag, atm, len(tokens))
 
     # ------------------------------------------------------------ helpers
 
@@ -502,7 +545,8 @@ class OptionsTrack:
                 "entries_today": self.executor.trades_today,
                 "pnl_today": round(self.executor.realised_pnl_today, 2),
                 "stopped": self.stopped_reason, "atm": self.subscribed_atm,
-                "future": self.future_symbol, "expiry": self.universe.expiry.isoformat()}
+                "future": self.future_symbol, "expiry": self.universe.expiry.isoformat(),
+                "experiment": self.profile.experiment}
 
     def _status_suffix(self) -> str:
         pos = self.executor.position

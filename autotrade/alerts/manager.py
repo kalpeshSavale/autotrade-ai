@@ -24,7 +24,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 from autotrade.alerts.telegram import DisabledNotifier, Notifier
-from autotrade.db.models import EQUITY_TRACK, OPTIONS_TRACK
+from autotrade.db.models import EQUITY_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK
 from autotrade.engine.market_hours import ist_clock
 from autotrade.engine.reporter import rupees
 from autotrade.timeutils import ensure_utc, utc_now
@@ -33,8 +33,9 @@ logger = logging.getLogger(__name__)
 
 PROBLEM_REPEAT = timedelta(minutes=10)
 SYSTEM = "System"
-TRACK_LABELS = {EQUITY_TRACK: "Equity (A)", OPTIONS_TRACK: "Options (C)"}
-EVENT_TRACKS = {"engine": EQUITY_TRACK, "options": OPTIONS_TRACK}
+TRACK_LABELS = {EQUITY_TRACK: "Equity (A)", OPTIONS_TRACK: "Options (C)",
+                OPTIONS_C3_TRACK: "Options C3 (EXPERIMENT, no SL)"}
+EVENT_TRACKS = {"engine": EQUITY_TRACK, "options": OPTIONS_TRACK, "options_c3": OPTIONS_C3_TRACK}
 ATLAS_HINT = ("If this keeps happening, check MongoDB Atlas -> Network Access: your current "
               "internet IP address must be on the IP Access List.")
 
@@ -125,6 +126,9 @@ class AlertManager:
                  f"Equity capital: {rupees(s.paper_capital)}"]
         if OPTIONS_TRACK in tracks:
             lines.append(f"Options capital: {rupees(s.options_capital)}")
+        if OPTIONS_C3_TRACK in tracks:
+            lines.append(f"Options C3 capital: {rupees(s.options_c3_capital)} "
+                         f"(EXPERIMENT: no stop-loss, no daily limit, paper only)")
         lines.append("Tracks: " + ", ".join(track_label(t) for t in tracks))
         lines.append(f"Trade alerts: {'ON' if self.trades else 'OFF'}")
         self.send("Bot STARTED", lines)
@@ -163,10 +167,10 @@ class AlertManager:
         self.send("Manual kill switch is OFF again", ["New entries are allowed again (within the "
                                                      "normal limits)."])
 
-    def options_disabled(self, reason: str) -> None:
-        self.send("Options track switched OFF for today", [f"Reason: {reason}",
-                                                           "The equity track continues normally."],
-                  OPTIONS_TRACK)
+    def options_disabled(self, reason: str, track: str = OPTIONS_TRACK) -> None:
+        title = "Options track switched OFF for today" if track == OPTIONS_TRACK else \
+            f"{track_label(track)} switched OFF for today"
+        self.send(title, [f"Reason: {reason}", "The equity track continues normally."], track)
 
     # ------------------------------------------------------------ trades
 
@@ -187,8 +191,11 @@ class AlertManager:
 
     def trade_entry(self, track: str, d: dict[str, Any]) -> None:
         side = d.get("direction") or "BUY"
-        lines = [f"Qty {d.get('quantity')} @ {d.get('price', 0):.2f}",
-                 f"Stop-loss {d.get('stop_loss', 0):.2f} | target {d.get('target', 0):.2f}"]
+        if d.get("stop_loss") is None and d.get("target") is None and track == OPTIONS_C3_TRACK:
+            stops = "NO stop-loss, NO target (experiment)"
+        else:
+            stops = f"Stop-loss {d.get('stop_loss') or 0:.2f} | target {d.get('target') or 0:.2f}"
+        lines = [f"Qty {d.get('quantity')} @ {d.get('price', 0):.2f}", stops]
         if d.get("note"):
             lines.append(str(d["note"]))
         self.send(f"ENTRY {side} {d.get('symbol')}", lines, track, d.get("at"))

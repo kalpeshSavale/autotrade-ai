@@ -1,4 +1,4 @@
-"""Options journal report (Track C) for a date range.
+"""Options journal report (Track C, or the options_c3 experiment) for a date range.
 
 Results (trades, win rate, average win/loss, expectancy, charges, net P&L),
 broken down by exit reason, CE vs PE, hour of entry and days to expiry; the
@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
 
-from autotrade.db.models import OPTIONS_TRACK, PaperTrade
+from autotrade.db.models import OPTIONS_C3_TRACK, OPTIONS_TRACK, PaperTrade
 from autotrade.journal.report import Group, _day_bounds, _pct, _rs
 from autotrade.timeutils import IST
 
@@ -37,7 +37,10 @@ IV_DROP_POINTS = 1.0  # IV down by 1 percentage point or more counts as an "IV d
 EXIT_LABELS = {"STOP_LOSS": "SL (stop-loss)", "TARGET": "target", "TIME_STOP": "time stop",
                "OPPOSITE_CROSS": "opposite cross", "SQUARE_OFF": "15:15 square-off",
                "KILL_SWITCH": "kill switch", "DAILY_LOSS": "daily loss stop",
-               "STALE_PREVIOUS_DAY": "left over from an earlier day"}
+               "STALE_PREVIOUS_DAY": "left over from an earlier day",
+               "TRACK_DISABLED": "track switched off (error)"}
+TRACK_NAMES = {OPTIONS_TRACK: "NIFTY OPTIONS (Track C)",
+               OPTIONS_C3_TRACK: "NIFTY OPTIONS C3 (EXPERIMENT: no stop-loss, no daily limit)"}
 COSTS, NO_DATA, DIRECTION, IV_DROP, TIME_DECAY, OTHER = (
     "costs (charges/spread)", "not enough data", "direction wrong", "IV drop", "time decay", "other")
 
@@ -90,6 +93,7 @@ class OptionsReport:
     first_day: date
     last_day: date
     trades: list[PaperTrade]
+    track: str = OPTIONS_TRACK
     totals: Group = field(default_factory=Group)
     by_exit: dict[str, Group] = field(default_factory=dict)
     by_type: dict[str, Group] = field(default_factory=dict)
@@ -111,10 +115,15 @@ class OptionsReport:
         return _mean([getattr(t, name) for t in self.trades])
 
 
-def build_options_report(repos: Any, first_day: date, last_day: date) -> OptionsReport:
+def load_trades(repos: Any, first_day: date, last_day: date, track: str = OPTIONS_TRACK) -> list[PaperTrade]:
     start, end = _day_bounds(first_day, last_day)
-    trades = repos.paper_trades.find_between(start, end - timedelta(microseconds=1), track=OPTIONS_TRACK)
-    report = OptionsReport(first_day=first_day, last_day=last_day, trades=trades)
+    return repos.paper_trades.find_between(start, end - timedelta(microseconds=1), track=track)
+
+
+def build_options_report(repos: Any, first_day: date, last_day: date,
+                         track: str = OPTIONS_TRACK) -> OptionsReport:
+    trades = load_trades(repos, first_day, last_day, track)
+    report = OptionsReport(first_day=first_day, last_day=last_day, trades=trades, track=track)
     for t in trades:
         report.totals.add(t)
         report.by_exit.setdefault(t.exit_reason, Group()).add(t)
@@ -141,7 +150,8 @@ def format_options_report(r: OptionsReport) -> str:
     days = r.first_day.strftime("%d %b %Y") if r.first_day == r.last_day else \
         f"{r.first_day:%d %b %Y} to {r.last_day:%d %b %Y}"
     t = r.totals
-    out = ["=" * 78, f"OPTIONS JOURNAL — NIFTY OPTIONS (Track C) — {days} (IST, paper trading)", "=" * 78]
+    out = ["=" * 78, f"OPTIONS JOURNAL — {TRACK_NAMES.get(r.track, r.track)} — {days} (IST, paper trading)",
+           "=" * 78]
     if t.trades < MIN_TRADES:
         out.append(f"WARNING: only {t.trades} closed trade(s) — fewer than {MIN_TRADES}. These numbers are "
                    f"NOT statistically meaningful yet; treat them as anecdotes.")

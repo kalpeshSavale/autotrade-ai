@@ -2,7 +2,9 @@
 
 Everything here runs inside a try/except in the runner: if the options track
 can't start (scrip master problem, no futures history, ...), a warning is
-printed and the EQUITY track starts as normal.
+printed and the EQUITY track starts as normal. options_c and the options_c3
+EXPERIMENT are built by separate calls with separate try/excepts, so one of
+them failing never stops the other.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from autotrade.engine.catch_up import HOLIDAYS_KEY
 from autotrade.engine.reporter import EventReporter
 from autotrade.options.contracts import Contract, build_universe
 from autotrade.options.isolation import IsolatedTrack
+from autotrade.options.profiles import OPTIONS_C, OptionsProfile
 from autotrade.options.track import OptionsTrack
 from autotrade.timeutils import ensure_utc, ist_today
 
@@ -53,14 +56,47 @@ def build_options_track(
     gateway: Any,
     feed: Any,
     now: datetime,
+    profile: OptionsProfile = OPTIONS_C,
+    history: pd.DataFrame | None = None,
 ) -> IsolatedTrack:
+    """`history`: futures candles already loaded by the other options track (saves a download)."""
     now = ensure_utc(now)
-    reporter = EventReporter(repos.audit_log, event_prefix="options")
+    if profile.experiment:
+        _refuse_if_switched_off_today(repos, profile, now)
+    reporter = EventReporter(repos.audit_log, event_prefix=profile.event_prefix)
     universe = build_universe(scrip_rows, ist_today(now), settings.options_underlying,
                               settings.options_futures_roll_days, _holidays(repos))
     track = OptionsTrack(settings, repos, universe, reporter, feed=feed,
-                         spot_fallback=index_ltp_fallback(gateway, universe.index), started_at=now)
-    future = universe.future.instrument()
+                         spot_fallback=index_ltp_fallback(gateway, universe.index), started_at=now,
+                         profile=profile)
+    if history is not None and not history.empty:
+        track.load_history(history)
+        reporter.info(f"{profile.tag} warm-up: {len(track.history)} candles of {universe.future.trading_symbol} "
+                      f"(shared with the other options track)")
+    else:
+        _warm_up(track, repos, fetcher, reporter, now)
+    track.start(now)
+    track.subscribe()
+    if profile.experiment:  # ANY error switches the experiment off for the day
+        return IsolatedTrack(track, reporter, max_errors=1, label=profile.tag,
+                             system_state=repos.system_state, disabled_key=profile.disabled_key,
+                             close_on_disable=True)
+    return IsolatedTrack(track, reporter, label=profile.tag)
+
+
+def _refuse_if_switched_off_today(repos: Repositories, profile: OptionsProfile, now: datetime) -> None:
+    try:
+        state = repos.system_state.get(profile.disabled_key)
+    except DatabaseUnavailable:
+        return
+    if isinstance(state, dict) and state.get("trade_date") == ist_today(now).isoformat():
+        raise RuntimeError(f"{profile.tag} was switched off earlier today after an error "
+                           f"({state.get('reason', '')}); it starts again tomorrow")
+
+
+def _warm_up(track: OptionsTrack, repos: Repositories, fetcher: CandleFetcher,
+             reporter: EventReporter, now: datetime) -> None:
+    future = track.universe.future.instrument()
     try:
         stored = repos.candles.find_dataframe(future.symbol, now - timedelta(days=LOOKBACK_CALENDAR_DAYS), now)
     except DatabaseUnavailable:
@@ -69,8 +105,5 @@ def build_options_track(
     if not load.downloaded.empty:
         repos.candles.upsert_dataframe(future.symbol, load.downloaded)
     track.load_history(load.frame)
-    reporter.info(f"OPTIONS warm-up: {len(load.frame)} candles of {future.symbol} "
+    reporter.info(f"{track.tag} warm-up: {len(load.frame)} candles of {future.symbol} "
                   f"({load.from_db} from MongoDB, {len(load.downloaded)} downloaded)")
-    track.start(now)
-    track.subscribe()
-    return IsolatedTrack(track, reporter)

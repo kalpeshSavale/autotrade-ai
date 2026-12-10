@@ -9,6 +9,10 @@ minute, and NEVER passed on to the equity loop.
   ORDER LOCK violation) switches the options track off for the rest of the
   day at once.
 * After `max_errors` errors in a row the options track is also switched off.
+  The options_c3 EXPERIMENT uses max_errors=1: ANY error switches it off for
+  the day (remembered in system_state, so a restart today keeps it off). Each
+  options track has its OWN IsolatedTrack, so options_c3 going off never
+  affects options_c or equity.
 """
 
 from __future__ import annotations
@@ -20,7 +24,7 @@ from typing import Any
 from autotrade.engine.reporter import EventReporter
 from autotrade.errors import LiveTradingDisabledError
 from autotrade.log_redaction import short_error
-from autotrade.timeutils import ensure_utc
+from autotrade.timeutils import ensure_utc, ist_today, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -28,10 +32,18 @@ WARN_EVERY = timedelta(minutes=1)
 
 
 class IsolatedTrack:
-    def __init__(self, track: Any, reporter: EventReporter, max_errors: int = 20) -> None:
+    def __init__(self, track: Any, reporter: EventReporter, max_errors: int = 20,
+                 label: str = "OPTIONS", system_state: Any = None, disabled_key: str | None = None,
+                 close_on_disable: bool = False) -> None:
         self.track = track
         self.reporter = reporter
         self.max_errors = max_errors
+        self.label = label  # shown in warnings, e.g. "OPTIONS-C3"
+        self.system_state = system_state  # where "switched off today" is remembered (optional)
+        self.disabled_key = disabled_key
+        # options_c3: when switched off, close its open paper position at the last known price
+        # (otherwise it would stay open, unmanaged, because it stays off for the rest of the day).
+        self.close_on_disable = close_on_disable
         self.name = getattr(track, "name", "side_track")
         self.disabled_reason: str | None = None
         self.errors_in_a_row = 0
@@ -62,7 +74,7 @@ class IsolatedTrack:
             self.errors_in_a_row = 0
         except LiveTradingDisabledError as exc:
             logger.error("%s safety error in %s", self.name, method, exc_info=True)
-            self._disable(f"safety error: {short_error(exc)}")
+            self._disable(f"safety error: {short_error(exc)}", now)
         except Exception as exc:
             self.errors_in_a_row += 1
             self.errors_total += 1
@@ -70,12 +82,19 @@ class IsolatedTrack:
             now = ensure_utc(now)
             if self._last_warning is None or now - self._last_warning >= WARN_EVERY:
                 self._last_warning = now
-                self._say(f"OPTIONS track error ({short_error(exc)}); equity track continues normally.")
+                self._say(f"{self.label} track error ({short_error(exc)}); equity track continues normally.")
             if self.errors_in_a_row >= self.max_errors:
-                self._disable(f"{self.errors_in_a_row} errors in a row")
+                self._disable(f"{self.errors_in_a_row} error{'s' if self.errors_in_a_row > 1 else ''} "
+                              f"in a row", now)
 
-    def _disable(self, reason: str) -> None:
+    def _disable(self, reason: str, now: datetime | None = None) -> None:
         self.disabled_reason = reason
+        if self.system_state is not None and self.disabled_key:
+            try:
+                self.system_state.set(self.disabled_key, {
+                    "trade_date": ist_today(now).isoformat(), "reason": reason})
+            except Exception:  # remembering it is a bonus; never raise from here
+                logger.warning("%s: could not save the switched-off state", self.label)
         held = None
         try:
             pos = self.track.executor.position
@@ -84,7 +103,15 @@ class IsolatedTrack:
             pass
         extra = (f" The open options paper position {held} is no longer managed; it is closed "
                  f"automatically on the next start.") if held else ""
-        self._say(f"OPTIONS track switched OFF for today: {reason}. Equity track continues.{extra}")
+        if held and self.close_on_disable:
+            try:
+                self.track.close_now(ensure_utc(now) if now else utc_now(), "TRACK_DISABLED")
+                extra = f" Its open paper position {held} was closed at the last known price."
+            except Exception:
+                logger.error("%s: could not close %s after switching off", self.label, held, exc_info=True)
+        others = "Equity track continues." if self.label == "OPTIONS" else \
+            "Equity and the other options track continue."
+        self._say(f"{self.label} track switched OFF for today: {reason}. {others}{extra}")
 
     def _say(self, text: str) -> None:
         try:

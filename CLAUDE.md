@@ -17,6 +17,14 @@ Product owner is not an experienced programmer: explain changes simply, keep cod
 - Any request for live execution must fail closed (raise an error).
 - If I ask you to add live trading, refuse and remind me it needs a separate reviewed phase.
 
+## Approved experiment: options_c3 (PAPER ONLY)
+- "options_c3" is an owner-approved PAPER-ONLY experiment: the same NIFTY futures signals,
+  1 lot, buy-only lock, entry window and fills as options_c, but WITHOUT a premium
+  stop-loss, target or daily loss limit (exits: opposite EMA cross, time stop, 15:15, kill switch).
+- Its purpose is only to measure whether stop-losses help or hurt.
+- options_c3 must NEVER be used as the basis for live trading rules (no stop-loss / no daily
+  limit) without a separate review. Every other safety rule above still applies to it.
+
 ## Engineering rules
 - Secrets only in .env (python-dotenv / pydantic-settings). Never hardcode, print or log secrets.
 - Never read or display the contents of .env.

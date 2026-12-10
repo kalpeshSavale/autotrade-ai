@@ -17,12 +17,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from autotrade.config import get_settings  # noqa: E402
 from autotrade.db import mongo  # noqa: E402
-from autotrade.db.models import EQUITY_TRACK, OPTIONS_TRACK  # noqa: E402
+from autotrade.db.models import EQUITY_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK  # noqa: E402
 from autotrade.db.repositories import Repositories  # noqa: E402
 from autotrade.journal.report import build_journal_report, format_journal_report  # noqa: E402
 from autotrade.timeutils import ist_today  # noqa: E402
 
-TRACKS = {"equity_a": [EQUITY_TRACK], "options_c": [OPTIONS_TRACK], "all": [EQUITY_TRACK, OPTIONS_TRACK]}
+TRACKS = {"equity_a": [EQUITY_TRACK], "options_c": [OPTIONS_TRACK], "options_c3": [OPTIONS_C3_TRACK],
+          "all": [EQUITY_TRACK, OPTIONS_TRACK, OPTIONS_C3_TRACK]}
 
 
 def main(argv: list[str] | None = None) -> int:

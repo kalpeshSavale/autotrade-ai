@@ -14,10 +14,11 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Any, Iterable
 
-from autotrade.db.models import EQUITY_TRACK, OPTIONS_TRACK, PaperTrade, Signal
+from autotrade.db.models import EQUITY_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, OPTIONS_TRACKS, PaperTrade, Signal
 from autotrade.timeutils import IST, UTC
 
-TRACK_TITLES = {EQUITY_TRACK: "EQUITY (Track A)", OPTIONS_TRACK: "NIFTY OPTIONS (Track C)"}
+TRACK_TITLES = {EQUITY_TRACK: "EQUITY (Track A)", OPTIONS_TRACK: "NIFTY OPTIONS (Track C)",
+                OPTIONS_C3_TRACK: "NIFTY OPTIONS C3 (EXPERIMENT: no stop-loss, no daily limit)"}
 NO_OUTCOME = "NOT RECORDED"  # signals saved before the journal existed
 
 
@@ -118,7 +119,7 @@ def _day_bounds(first_day: date, last_day: date) -> tuple[datetime, datetime]:
 
 def group_key(trade: PaperTrade) -> str:
     """Equity: the stock. Options: CE or PE (each contract is a different symbol)."""
-    if trade.track == OPTIONS_TRACK and trade.details.get("option_type"):
+    if trade.track in OPTIONS_TRACKS and trade.details.get("option_type"):
         return str(trade.details["option_type"])
     return trade.symbol
 
@@ -208,7 +209,7 @@ def format_journal_report(r: JournalReport) -> str:
         out.append("BY HOUR OF ENTRY (IST)")
         for hour in sorted(r.by_hour):
             out.append(_group_line(f"{hour:02d}:00-{hour:02d}:59", r.by_hour[hour]))
-        out.append("BY SYMBOL" if r.track != OPTIONS_TRACK else "BY OPTION TYPE")
+        out.append("BY SYMBOL" if r.track not in OPTIONS_TRACKS else "BY OPTION TYPE")
         for key, group in sorted(r.by_symbol.items(), key=lambda kv: (-kv[1].net, kv[0])):
             out.append(_group_line(key, group))
         out.append("STRATEGY VERSIONS")

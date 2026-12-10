@@ -65,7 +65,8 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict[str, Any]]] = [
      {"name": "version_exit_time"}),
     (PAPER_TRADES, [("signal_id", ASCENDING)], {"name": "signal"}),
     (PAPER_TRADES, [("run_id", ASCENDING)], {"name": "run"}),
-    (POSITIONS, [("symbol", ASCENDING)], {"unique": True, "name": "uniq_symbol"}),
+    # One position per symbol PER TRACK (options_c and options_c3 may hold the same option).
+    (POSITIONS, [("symbol", ASCENDING), ("track", ASCENDING)], {"unique": True, "name": "uniq_symbol_track"}),
     (DAILY_SUMMARY, [("trade_date", ASCENDING)], {"unique": True, "name": "uniq_trade_date"}),
     (AUDIT_LOG, [("timestamp", DESCENDING)], {"name": "time"}),
     (AUDIT_LOG, [("event", ASCENDING), ("timestamp", DESCENDING)], {"name": "event_time"}),
@@ -79,6 +80,8 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict[str, Any]]] = [
      {"name": "equity_version_date"}),
     (RUNS, [("strategy_version_ids.options_c", ASCENDING), ("trade_date", DESCENDING)],
      {"name": "options_version_date"}),
+    (RUNS, [("strategy_version_ids.options_c3", ASCENDING), ("trade_date", DESCENDING)],
+     {"name": "options_c3_version_date"}),
     (BATCH_STATS, [("track", ASCENDING), ("candle_end", ASCENDING)], {"unique": True, "name": "uniq_track_batch"}),
     (BATCH_STATS, [("trade_date", ASCENDING), ("track", ASCENDING)], {"name": "date_track"}),
     (BATCH_STATS, [("candle_end", DESCENDING), ("track", ASCENDING)], {"name": "time_track"}),
@@ -114,6 +117,8 @@ OBSOLETE_INDEXES: list[tuple[str, str]] = [
     (CANDLES, "uniq_symbol_timestamp"),
     # Phase 4: paper_trades now stores round trips keyed by exit_time.
     (PAPER_TRADES, "symbol_time"),
+    # options_c3: positions are now unique per symbol AND track (uniq_symbol_track).
+    (POSITIONS, "uniq_symbol"),
 ]
 
 
