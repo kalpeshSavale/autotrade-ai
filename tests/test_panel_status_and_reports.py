@@ -199,22 +199,6 @@ def test_hash_panel_password_script() -> None:
 
 # ---------------------------------------------------------------- launcher
 
-def test_run_control_panel_uses_the_address_and_port_from_settings(monkeypatch, capsys) -> None:
-    script = load_script("run_control_panel")
-    settings = Settings(_env_file=None, panel_host="100.64.0.5", panel_port=8600)
-    monkeypatch.setattr(script, "get_settings", lambda: settings)
-    calls = []
-    assert script.main([], call=lambda command, **kw: calls.append((command, kw)) or 0) == 0
-    command, kwargs = calls[0]
-    assert command[1:4] == ["-m", "streamlit", "run"] and command[4].endswith("control_panel.py")
-    assert command[command.index("--server.address") + 1] == "100.64.0.5"
-    assert command[command.index("--server.port") + 1] == "8600"
-    assert command[command.index("--runner.magicEnabled") + 1] == "false"
-    assert kwargs["cwd"] == str(ROOT)
-    out = capsys.readouterr().out
-    assert "http://100.64.0.5:8600" in out and "no PANEL_PASSWORD" in out
-
-
-def test_default_panel_address_is_this_computer_only() -> None:
+def test_default_panel_address_is_auto_on_port_8501() -> None:
     s = Settings(_env_file=None)
-    assert (s.panel_host, s.panel_port) == ("127.0.0.1", 8501)
+    assert (s.panel_host, s.panel_port) == ("auto", 8501)  # rules: tests/test_panel_network.py

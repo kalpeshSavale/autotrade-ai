@@ -137,9 +137,9 @@ def test_check_setup_alert_survives_broken_settings() -> None:
 
 def test_check_setup_main_alerts_only_with_flag(monkeypatch, capsys) -> None:
     script = load_script("check_setup")
-    monkeypatch.setattr(script, "run_checks", lambda: results(("SmartAPI login", "FAIL")))
+    monkeypatch.setattr(script, "run_checks", lambda **kw: results(("SmartAPI login", "FAIL")))
     calls = []
-    monkeypatch.setattr(script, "send_failure_alert", lambda r: calls.append(r) or "Telegram alert sent.")
+    monkeypatch.setattr(script, "send_failure_alert", lambda r, **kw: calls.append(r) or "Telegram alert sent.")
     assert script.main([]) == 1
     assert calls == []
     assert script.main(["--alert"]) == 1
@@ -149,8 +149,8 @@ def test_check_setup_main_alerts_only_with_flag(monkeypatch, capsys) -> None:
 
 def test_check_setup_main_passes_without_alert(monkeypatch, capsys) -> None:
     script = load_script("check_setup")
-    monkeypatch.setattr(script, "run_checks", lambda: results(("x", "PASS")))
-    monkeypatch.setattr(script, "send_failure_alert", lambda r: pytest.fail("no alert when all pass"))
+    monkeypatch.setattr(script, "run_checks", lambda **kw: results(("x", "PASS")))
+    monkeypatch.setattr(script, "send_failure_alert", lambda r, **kw: pytest.fail("no alert when all pass"))
     assert script.main(["--alert"]) == 0
     assert "ALL CHECKS PASSED" in capsys.readouterr().out
 

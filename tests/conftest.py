@@ -29,7 +29,7 @@ from autotrade.settings_summary import known_env_names
 REAL_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
 SETTINGS_ENV_PREFIXES = ("ANGEL_", "MONGODB_", "TELEGRAM_", "OPTIONS_", "ALERTS_", "STRATEGY_",
                          "HISTORY_", "PAPER_", "EXECUTION_", "BROKER_", "CATCH_UP_", "STALL_",
-                         "PANEL_", "BOT_")
+                         "PANEL_", "BOT_", "ATLAS_")
 
 
 class RealEnvFileRead(RuntimeError):

@@ -334,7 +334,7 @@ def test_check_setup_rate_limit_is_a_failure_when_mongodb_fails_too(tmp_path) ->
 def test_check_setup_script_exits_0_with_a_warning(monkeypatch, capsys) -> None:
     script = load_script("check_setup")
     warn = sc.CheckResult(name="RELIANCE 5-min candles", status="WARN", detail="Angel One rate limit")
-    monkeypatch.setattr(script, "run_checks", lambda: [sc.CheckResult(name="SmartAPI login", status="PASS"), warn])
+    monkeypatch.setattr(script, "run_checks", lambda **kw: [sc.CheckResult(name="SmartAPI login", status="PASS"), warn])
     monkeypatch.setattr(script, "send_failure_alert", lambda results: pytest.fail("no alert for a warning"))
     assert script.main(["--alert"]) == 0
     assert "ALL CHECKS PASSED (1 warning(s): RELIANCE 5-min candles)" in capsys.readouterr().out

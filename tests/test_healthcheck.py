@@ -1,5 +1,6 @@
 """Server health check (autotrade/ops/healthcheck.py, scripts/healthcheck.py) and the
-headless / server parts of the panel launcher. Every outside call is faked."""
+headless (no console) parts of the trader. Every outside call is faked.
+The panel launcher / Tailscale rules are tested in tests/test_panel_network.py."""
 
 from __future__ import annotations
 
@@ -127,39 +128,6 @@ def test_healthcheck_script_prints_and_sends(monkeypatch, capsys, settings) -> N
     assert "Health: OK" in capsys.readouterr().out and "Server OK" in sent[0]
     failing = [CheckResult(name="MongoDB", status="FAIL", detail="down")]
     assert script.main([], checks=lambda s: failing, send=lambda s, t: False) == 1
-
-
-# ---------------------------------------------------------------- panel launcher on the server
-
-def test_panel_binds_to_the_tailscale_address(monkeypatch, settings) -> None:
-    script = load_script("run_control_panel")
-    monkeypatch.setattr(script, "get_settings", lambda: settings)
-    monkeypatch.setattr(script, "password_required", lambda s: True)
-    seen: list[list[str]] = []
-    assert script.main(["--tailscale"], call=lambda cmd, **kw: seen.append(cmd) or 0,
-                       find_tailscale=lambda: "100.101.102.103") == 0
-    assert seen[0][seen[0].index("--server.address") + 1] == "100.101.102.103"
-
-
-def test_panel_does_not_start_without_tailscale(monkeypatch, capsys, settings) -> None:
-    script = load_script("run_control_panel")
-    monkeypatch.setattr(script, "get_settings", lambda: settings)
-    called: list[object] = []
-    code = script.main(["--tailscale"], call=lambda *a, **k: called.append(a), find_tailscale=lambda: None)
-    assert code == script.NO_TAILSCALE_EXIT_CODE and not called  # never falls back to 0.0.0.0
-    assert "NOT started" in capsys.readouterr().out
-
-
-def test_tailscale_ip_accepts_only_tailscale_addresses() -> None:
-    script = load_script("run_control_panel")
-    answer = lambda out: (lambda *a, **k: SimpleNamespace(returncode=0, stdout=out))  # noqa: E731
-    assert script.tailscale_ip(answer("100.64.1.2\n")) == "100.64.1.2"
-    assert script.tailscale_ip(answer("192.168.1.5\n")) is None
-    assert script.tailscale_ip(answer("")) is None
-
-    def missing(*a, **k):
-        raise FileNotFoundError("tailscale")
-    assert script.tailscale_ip(missing) is None
 
 
 # ---------------------------------------------------------------- headless (systemd, no console)

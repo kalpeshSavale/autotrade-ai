@@ -17,6 +17,7 @@ SAFETY: EXECUTION_MODE only accepts "paper". Any other value (e.g. "live")
 makes Settings() raise a validation error, so the program stops at startup.
 """
 
+import ipaddress
 import json
 from datetime import time
 from functools import lru_cache
@@ -28,6 +29,7 @@ from pydantic.fields import FieldInfo
 from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 ALLOWED_EXECUTION_MODE = "paper"
+TAILSCALE_NETWORK = ipaddress.ip_network("100.64.0.0/10")  # Tailscale gives addresses from here
 
 # Phase 4 settings where a blank value in .env means "use the default".
 RISK_AND_COST_FIELDS = (
@@ -66,9 +68,14 @@ ALERT_FIELDS = ("telegram_bot_token", "telegram_chat_id", "alerts_trades", "aler
 PANEL_FIELDS = ("panel_host", "panel_port", "panel_password", "bot_control_backend",
                 "bot_service_name", "bot_systemd_use_sudo")
 
+# MongoDB Atlas Administration API key (optional): lets check_setup add this computer's
+# new public IP to the Atlas access list by itself (autotrade/ops/atlas_access.py).
+ATLAS_FIELDS = ("atlas_public_key", "atlas_private_key", "atlas_project_id")
+
 # Secrets: ONLY in .env, never in config/settings.json, never shown by the control panel.
 SECRET_SETTINGS = ("angel_api_key", "angel_client_code", "angel_pin", "angel_totp_secret",
-                   "mongodb_uri", "telegram_bot_token", "telegram_chat_id", "panel_password")
+                   "mongodb_uri", "telegram_bot_token", "telegram_chat_id", "panel_password",
+                   *ATLAS_FIELDS)
 # Never read from settings.json and never editable (paper trading only).
 LOCKED_SETTINGS = ("execution_mode",)
 
@@ -260,9 +267,19 @@ class Settings(BaseSettings):
     # script restarts it (0 = never). Open positions are reloaded from MongoDB.
     stall_exit_minutes: int = Field(default=10, ge=0, le=120)
 
+    # --- MongoDB Atlas Administration API (optional, SECRETS: .env only) ---
+    # Project-level API key with ONLY the "Project Network Access Manager" role.
+    atlas_public_key: SecretStr | None = None
+    atlas_private_key: SecretStr | None = None
+    atlas_project_id: SecretStr | None = None
+
     # --- Control panel (app/control_panel.py) and bot control ---
-    # The panel listens here. On the server: the Tailscale address (e.g. 100.x.y.z).
-    panel_host: str = "127.0.0.1"
+    # Where the panel listens (it NEVER listens on 0.0.0.0 or a LAN / public address):
+    #   "auto"       this computer (127.0.0.1) + its Tailscale address if Tailscale runs
+    #   "127.0.0.1"  this computer only ("localhost" means the same)
+    #   "100.x.y.z"  this computer + that Tailscale address
+    # Reachable via Tailscale = PANEL_PASSWORD is required (see scripts/run_control_panel.py).
+    panel_host: str = "auto"
     panel_port: int = Field(default=8501, ge=1, le=65535)
     # Optional: if set (in .env), the panel asks for this password. Plain text or a
     # hash made by scripts\hash_panel_password.py ("pbkdf2_sha256$...").
@@ -300,6 +317,22 @@ class Settings(BaseSettings):
             raise ValueError("BROKERAGE_MIN_PER_ORDER must not be more than BROKERAGE_MAX_PER_ORDER")
         return self
 
+    @field_validator("panel_host", mode="after")
+    @classmethod
+    def _safe_panel_host(cls, value: str) -> str:
+        """Only "auto", this computer, or a Tailscale address: never all interfaces / LAN / internet."""
+        text = value.strip().lower()
+        if text in ("auto", "localhost", "127.0.0.1"):
+            return "127.0.0.1" if text == "localhost" else text
+        try:
+            address = ipaddress.ip_address(text)
+        except ValueError:
+            address = None
+        if address is not None and address.version == 4 and address in TAILSCALE_NETWORK:
+            return text
+        raise ValueError(f"panel_host={value!r} is not allowed. Use \"auto\", \"127.0.0.1\" or this "
+                         "computer's Tailscale address (100.x.y.z). Never 0.0.0.0 or a LAN/public address.")
+
     @field_validator("execution_mode", mode="before")
     @classmethod
     def _only_paper(cls, value: object) -> str:
@@ -319,7 +352,7 @@ class Settings(BaseSettings):
         "strategy_rsi_short_min", "strategy_rsi_short_max", "strategy_volume_multiplier",
         "strategy_warmup_bars", "allow_short",
         *RISK_AND_COST_FIELDS, *OPTIONS_FIELDS, *ALERT_FIELDS, *ROBUSTNESS_FIELDS, *PANEL_FIELDS,
-        mode="before",
+        *ATLAS_FIELDS, mode="before",
     )
     @classmethod
     def _blank_means_default(cls, value: object, info: ValidationInfo) -> object:

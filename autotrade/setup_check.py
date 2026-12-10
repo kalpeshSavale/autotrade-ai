@@ -8,6 +8,7 @@ secret value before display.
 from __future__ import annotations
 
 from datetime import timedelta
+import time
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -18,7 +19,7 @@ from pymongo import MongoClient
 from autotrade.broker.instruments import Instrument, load_nse_equity_map
 from autotrade.broker.rate_limit_breaker import RateLimitBreaker
 from autotrade.broker.readonly_gateway import ReadOnlyGateway
-from autotrade.config import Settings
+from autotrade.config import SECRET_SETTINGS, Settings
 from autotrade.data.candles import CandleFetcher, is_rate_limit_error
 from autotrade.db import mongo
 from autotrade.log_redaction import redact_text
@@ -36,6 +37,10 @@ REQUIRED_KEYS = {
 TEST_SYMBOL = "RELIANCE"
 # Shared with the trader: a rate-limit pause seen here is respected by the trader and back.
 RATE_LIMIT_STATE_FILE = Path("logs") / "history_rate_limit.json"
+MONGO_CHECK_NAME = "MongoDB ping + indexes"
+ATLAS_CHECK_NAME = "Atlas access list"
+MONGO_RETRIES_AFTER_ATLAS = 3  # Atlas says ACTIVE a little before connections really work
+MONGO_RETRY_SECONDS = 15.0
 
 
 def default_fetcher(gateway: ReadOnlyGateway) -> CandleFetcher:
@@ -53,8 +58,8 @@ def _secret_values(settings: Settings | None) -> list[str]:
     if settings is None:
         return []
     values = []
-    for field in REQUIRED_KEYS.values():
-        value = getattr(settings, field)
+    for field in SECRET_SETTINGS:  # Angel, MongoDB, Telegram, panel and Atlas API secrets
+        value = getattr(settings, field, None)
         raw = value.get_secret_value() if hasattr(value, "get_secret_value") else value
         if raw and len(str(raw)) >= 3:
             values.append(str(raw))
@@ -168,11 +173,45 @@ def check_candles(
     return CheckResult(name=name, status="PASS", detail=f"{count} candles on {last_day} (token {instrument.token})")
 
 
+def atlas_row(access: Any) -> CheckResult:
+    """The table line for the Atlas access-list step (access: AtlasAccessResult)."""
+    ip = access.ip or "unknown"
+    if access.outcome == "added":
+        until = access.delete_after.astimezone(IST).strftime("%d %b %H:%M IST") if access.delete_after else "?"
+        return CheckResult(name=ATLAS_CHECK_NAME, status="PASS",
+                           detail=f"IP {ip} added automatically (temporary, until {until})")
+    return CheckResult(name=ATLAS_CHECK_NAME, status="WARN", detail=f"IP {ip}: {access.reason}")
+
+
+def check_mongo_with_atlas(settings: Settings, client_factory: Callable[..., Any],
+                           atlas_fix: Callable[[Settings, str | None], Any] | None,
+                           ip_lookup: Callable[[], str | None] | None,
+                           sleep: Callable[[float], None] = time.sleep) -> list[CheckResult]:
+    """MongoDB test; if it fails and atlas_fix is given, add this computer's public IP to
+    the Atlas access list (autotrade/ops/atlas_access.py) and test again."""
+    ip = ip_lookup() if atlas_fix is not None and ip_lookup is not None else None  # before the test
+    result = check_mongo(settings, client_factory)
+    if result.status != "FAIL" or atlas_fix is None:
+        return [result]
+    access = atlas_fix(settings, ip)
+    rows = [atlas_row(access)]
+    if access.outcome in ("added", "timeout"):
+        for _ in range(MONGO_RETRIES_AFTER_ATLAS):
+            result = check_mongo(settings, client_factory)
+            if result.status == "PASS":
+                break
+            sleep(MONGO_RETRY_SECONDS)
+    return rows + [result]
+
+
 def run_checks(
     env_path: Path = Path(".env"),
     settings_factory: Callable[[], Settings] = Settings,
     mongo_client_factory: Callable[..., Any] = MongoClient,
     gateway_factory: Callable[[str], ReadOnlyGateway] | None = None,
+    atlas_fix: Callable[[Settings, str | None], Any] | None = None,
+    ip_lookup: Callable[[], str | None] | None = None,
+    sleep: Callable[[float], None] = time.sleep,
     **candle_kwargs: Any,
 ) -> list[CheckResult]:
     results = [check_env_file(env_path)]
@@ -189,7 +228,7 @@ def run_checks(
     if "MONGODB_URI" in missing:
         results.append(CheckResult(name="MongoDB ping + indexes", status="SKIP", detail="MONGODB_URI missing"))
     else:
-        results.append(check_mongo(settings, mongo_client_factory))
+        results.extend(check_mongo_with_atlas(settings, mongo_client_factory, atlas_fix, ip_lookup, sleep))
 
     if any(k.startswith("ANGEL_") for k in missing):
         results.append(CheckResult(name="SmartAPI login", status="SKIP", detail="Angel keys missing"))

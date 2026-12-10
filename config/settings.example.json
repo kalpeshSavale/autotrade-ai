@@ -70,7 +70,7 @@
   "catch_up_background_under_minutes": 30,
   "stall_alert_seconds": 60,
   "stall_exit_minutes": 10,
-  "panel_host": "127.0.0.1",
+  "panel_host": "auto",
   "panel_port": 8501,
   "bot_control_backend": "auto",
   "bot_service_name": "autotrade-bot",

@@ -118,7 +118,7 @@ LABELS: dict[str, tuple[str, str]] = {
     "strategy_warmup_bars": ("Warm-up candles", "Candles needed before the first signal."),
     "allow_short": ("Allow short trades", "Allow sell-first paper trades (equity)."),
     # display only
-    "panel_host": ("Panel address", "Where the panel listens (server: the Tailscale address)."),
+    "panel_host": ("Panel address", "auto = this computer + its Tailscale address (needs PANEL_PASSWORD); 127.0.0.1 = this computer only."),
     "panel_port": ("Panel port", "Port of the panel (default 8501)."),
     "bot_control_backend": ("Bot control", "systemd (Linux server), local (Windows) or auto."),
     "bot_service_name": ("systemd service", "Name of the bot's systemd service."),

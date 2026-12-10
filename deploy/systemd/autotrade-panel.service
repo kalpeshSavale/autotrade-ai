@@ -1,6 +1,7 @@
 # AutoTrade AI control panel (web page), PAPER TRADING ONLY.
-# --tailscale: listens on this server's Tailscale address and panel_port, never on all
-# interfaces. If Tailscale is not up yet it exits and systemd tries again in 10 s.
+# --tailscale: Streamlit on 127.0.0.1 + a relay on this server's Tailscale address (never
+# on all interfaces). Needs PANEL_PASSWORD in .env. If Tailscale is not up yet, or the
+# password is missing, it exits and systemd tries again in 10 s.
 # No NoNewPrivileges here: the panel needs "sudo -n" for the exact commands in
 # deploy/sudoers-autotrade (start/stop/restart/status of autotrade-bot.service only).
 [Unit]

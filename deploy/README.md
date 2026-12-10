@@ -158,9 +158,14 @@ On your laptop or phone (with Tailscale switched on) open:
 http://100.x.y.z:8501
 ```
 
-(use the address from `tailscale ip -4`). For an extra password put
-`PANEL_PASSWORD=...` in `.env` (a hash from `scripts\hash_panel_password.py` is best)
-and copy `.env` again (step 5), then `sudo systemctl restart autotrade-panel`.
+(use the address from `tailscale ip -4`) and log in with your panel password.
+
+The panel **requires** `PANEL_PASSWORD` in `.env` whenever it is reachable through
+Tailscale; without it the panel does not start (`journalctl -u autotrade-panel` says
+so). Make the line on your laptop with `scripts\hash_panel_password.py`, put it in
+`.env`, copy `.env` again (step 5), then `sudo systemctl restart autotrade-panel`.
+On the server Streamlit itself listens on 127.0.0.1 only; a small relay listens on
+the Tailscale address (never on the public IP).
 
 The **Setup** page has two buttons: "Run setup checks" (logs in to Angel One and
 downloads a few candles) and "Run health check" (disk, memory, time sync,
