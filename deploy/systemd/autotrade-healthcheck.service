@@ -1,0 +1,18 @@
+# AutoTrade AI daily server health check (PAPER TRADING ONLY; it only LOOKS).
+# Sends "Server OK" / "Server PROBLEM" to Telegram. Started by autotrade-healthcheck.timer.
+[Unit]
+Description=AutoTrade AI server health check (Telegram)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=autotrade
+WorkingDirectory=/opt/autotrade
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONIOENCODING=utf-8
+ExecStart=/opt/autotrade/.venv/bin/python scripts/healthcheck.py --telegram
+TimeoutStartSec=180
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full

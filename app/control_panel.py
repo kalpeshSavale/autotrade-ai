@@ -428,6 +428,24 @@ def page_setup(ctx: Any) -> None:
                 else:
                     st.success("All checks passed (warnings are OK).")
     with st.container(border=True):
+        st.markdown("**Server health** (disk, memory, time sync, MongoDB, Angel One reachable, services). "
+                    "No Angel One login and no data download. Same as scripts/healthcheck.py.")
+        if st.button("Run health check", key="run_health"):
+            with st.spinner("Checking..."):
+                try:
+                    health = ctx.health_check() if ctx.health_check else []
+                except Exception as exc:  # noqa: BLE001
+                    st.error(f"Health check failed to run: {short_error(exc)}")
+                    health = []
+            if health:
+                st.dataframe([{"check": safe(r.name), "result": r.status, "detail": redact(r.detail, ctx.settings)}
+                              for r in health], hide_index=True)
+                bad = [r.name for r in health if r.status == "FAIL"]
+                if bad:
+                    st.error(f"PROBLEM: {', '.join(safe(n) for n in bad)}")
+                else:
+                    st.success("Server OK (warnings are worth a look).")
+    with st.container(border=True):
         st.markdown("**MongoDB Atlas access**: Atlas only accepts connections from listed IP addresses.")
         if st.button("Show this machine's public IP", key="public_ip"):
             ip = ctx.public_ip()

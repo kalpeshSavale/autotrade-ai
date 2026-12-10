@@ -126,12 +126,15 @@ def test_no_page_shows_a_secret(monkeypatch, tmp_path, db, secret_settings, page
     leaky_check = CheckResult(name="SmartAPI login", status="FAIL",
                               detail="login failed for C123456 with key fake-api-key-123")
     ctx = make_context(secret_settings, fill(Repositories.from_db(db)), tmp_path / "logs",
-                       bot=FakeBot("running", 4242), run_checks=lambda: [leaky_check])
+                       bot=FakeBot("running", 4242), run_checks=lambda: [leaky_check],
+                       health_check=lambda: [leaky_check])
     monkeypatch.setattr(panel_context, "get_context", lambda: ctx)
 
     at = run_app(page, authed=True)
     if page == "Setup":
         at.button(key="run_checks").click().run()
+        at.button(key="run_health").click().run()
+        assert "PROBLEM: SmartAPI login" in all_text(at)
         at.button(key="public_ip").click().run()
         assert "203.0.113.7" in all_text(at)
     if page == "Logs":

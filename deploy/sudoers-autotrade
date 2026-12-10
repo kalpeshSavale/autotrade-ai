@@ -1,3 +1,11 @@
-# Lets the control panel (user "autotrade") start/stop/restart ONLY the bot service.
-# Install with:  sudo visudo -f /etc/sudoers.d/autotrade   (paste these lines)
-autotrade ALL=(root) NOPASSWD: /usr/bin/systemctl start --no-block autotrade-bot, /usr/bin/systemctl stop --no-block autotrade-bot, /usr/bin/systemctl is-active autotrade-bot
+# AutoTrade AI (PAPER TRADING ONLY): what the control panel user "autotrade" may run as root.
+# ONLY start / stop / restart / status of autotrade-bot.service, with the exact systemctl
+# path and exact arguments (sudo compares the whole command line). Nothing else.
+# "status --no-pager": without a pager there is no way to open a shell from the output.
+# setup_server.sh installs this as /etc/sudoers.d/autotrade (checked with visudo -c).
+# A test (tests/test_deploy.py) checks this rule matches autotrade/ops/bot_control.py.
+Cmnd_Alias AUTOTRADE_BOT = /usr/bin/systemctl start --no-block autotrade-bot.service, \
+                           /usr/bin/systemctl stop --no-block autotrade-bot.service, \
+                           /usr/bin/systemctl restart --no-block autotrade-bot.service, \
+                           /usr/bin/systemctl status --no-pager autotrade-bot.service
+autotrade ALL=(root) NOPASSWD: AUTOTRADE_BOT

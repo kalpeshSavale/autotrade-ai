@@ -35,6 +35,7 @@ class PanelContext:
     now: Callable[[], datetime] = utc_now
     public_ip: Callable[[], str | None] = public_ip
     run_checks: Callable[[], list[Any]] | None = None
+    health_check: Callable[[], list[Any]] | None = None
     extra: dict[str, Any] = field(default_factory=dict)
 
 
@@ -67,6 +68,14 @@ def default_run_checks() -> list[Any]:
     return run_checks(env_path=PROJECT_ROOT / ".env")
 
 
+def default_health_check(settings: Settings) -> Callable[[], list[Any]]:
+    def check() -> list[Any]:
+        from autotrade.ops.healthcheck import run_healthcheck
+
+        return run_healthcheck(settings)
+    return check
+
+
 def build_context() -> PanelContext:
     settings = Settings()  # read fresh on every page view: shows what the NEXT start uses
     install_log_redaction(settings)
@@ -82,7 +91,8 @@ def build_context() -> PanelContext:
         except Exception as exc:  # noqa: BLE001
             db_error = short_error(exc)
     return PanelContext(settings=settings, bot=create_bot_control(settings), repos=repos, db_error=db_error,
-                        ping=ping, notify=telegram_notifier(settings), run_checks=default_run_checks)
+                        ping=ping, notify=telegram_notifier(settings), run_checks=default_run_checks,
+                        health_check=default_health_check(settings))
 
 
 def get_context() -> PanelContext:

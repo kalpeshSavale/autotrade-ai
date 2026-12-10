@@ -225,6 +225,10 @@ def test_pid_alive_for_this_process_and_a_missing_one() -> None:
 
 # ---------------------------------------------------------------- systemd backend (Linux server)
 
+def systemctl_at(command: list[str]) -> int:
+    return command.index(bc.SYSTEMCTL)
+
+
 class FakeSystemctl:
     def __init__(self, unit_state: str = "inactive", fail: str | None = None) -> None:
         self.unit_state, self.fail = unit_state, fail
@@ -233,7 +237,7 @@ class FakeSystemctl:
     def __call__(self, command, **kwargs):
         assert kwargs["timeout"] > 0 and kwargs["check"] is False and "shell" not in kwargs
         self.commands.append(command)
-        action = command[command.index("systemctl") + 1]
+        action = command[systemctl_at(command) + 1]
         if action == "is-active":
             return SimpleNamespace(returncode=0 if self.unit_state == "active" else 3,
                                    stdout=self.unit_state + "\n", stderr="")
@@ -254,16 +258,16 @@ def systemd(tmp_path, **kwargs):
 def test_systemd_status(tmp_path, unit, state) -> None:
     control, fake = systemd(tmp_path, unit_state=unit)
     assert control.status().state == state
-    assert fake.commands == [["systemctl", "is-active", "autotrade-bot"]]  # status never needs sudo
+    assert fake.commands == [[bc.SYSTEMCTL, "is-active", "autotrade-bot.service"]]  # status never needs sudo
 
 
 def test_systemd_start_and_stop_commands(tmp_path) -> None:
     control, fake = systemd(tmp_path)
     assert "Start requested" in control.start()
-    assert fake.commands[-1] == ["sudo", "-n", "systemctl", "start", "--no-block", "autotrade-bot"]
+    assert fake.commands[-1] == ["sudo", "-n", bc.SYSTEMCTL, "start", "--no-block", "autotrade-bot.service"]
     fake.unit_state = "active"
     assert "Stop requested" in control.stop()
-    assert fake.commands[-1] == ["sudo", "-n", "systemctl", "stop", "--no-block", "autotrade-bot"]
+    assert fake.commands[-1] == ["sudo", "-n", bc.SYSTEMCTL, "stop", "--no-block", "autotrade-bot.service"]
     assert StopFlag(tmp_path / STOP_FLAG_NAME).is_requested()  # graceful: flag + SIGTERM
 
 
@@ -295,7 +299,7 @@ def test_systemd_without_sudo(tmp_path) -> None:
     fake = FakeSystemctl()
     control = bc.SystemdBotControl(service="autotrade-bot", use_sudo=False, run=fake, log_dir=tmp_path)
     control.start()
-    assert fake.commands[-1] == ["systemctl", "start", "--no-block", "autotrade-bot"]
+    assert fake.commands[-1] == [bc.SYSTEMCTL, "start", "--no-block", "autotrade-bot.service"]
 
 
 def test_restart_stops_waits_then_starts(tmp_path) -> None:
@@ -314,7 +318,7 @@ def test_restart_stops_waits_then_starts(tmp_path) -> None:
 
     control._run = finish_stop  # noqa: SLF001
     control.restart(timeout=60)
-    actions = [c[c.index("systemctl") + 1] for c in fake.commands if "is-active" not in c]
+    actions = [c[systemctl_at(c) + 1] for c in fake.commands if "is-active" not in c]
     assert actions == ["stop", "start"]
 
 

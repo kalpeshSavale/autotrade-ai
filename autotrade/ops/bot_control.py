@@ -6,8 +6,10 @@ Two ways to run the bot, same buttons:
   (see deploy/). Start = `systemctl start`, Stop = stop flag + `systemctl stop`
   (systemd sends SIGTERM, which the trader treats as a graceful stop),
   Status = `systemctl is-active` plus the trader's own lock file.
-  The panel usually runs as a normal user, so it calls `sudo -n systemctl ...`
-  (a sudoers rule allows exactly these commands; see deploy/README.md).
+  The panel usually runs as a normal user, so it calls
+  `sudo -n /usr/bin/systemctl start|stop --no-block autotrade-bot.service`; the
+  sudoers rule in deploy/sudoers-autotrade allows exactly SUDO_COMMANDS below
+  (start, stop, restart, status of the bot service) and nothing else.
 * "local" (Windows development): Start runs scripts\\start_trading_day.ps1 in a
   new window (setup checks + automatic restarts, exactly like the daily task);
   on other systems it runs the trader directly. Stop = the stop flag.
@@ -44,6 +46,19 @@ LAUNCHER_PID_NAME = "bot_launcher.pid"
 START_SCRIPT = PROJECT_ROOT / "scripts" / "start_trading_day.ps1"
 RUNNER_SCRIPT = PROJECT_ROOT / "scripts" / "run_paper_trader.py"
 COMMAND_TIMEOUT = 20.0  # seconds for one systemctl call
+SYSTEMCTL = "/usr/bin/systemctl"  # exact path: sudoers matches the full command line
+
+
+def unit_name(service: str) -> str:
+    return service if service.endswith(".service") else f"{service}.service"
+
+
+def sudo_commands(service: str = "autotrade-bot") -> list[list[str]]:
+    """The ONLY commands the panel user may run with sudo (deploy/sudoers-autotrade must
+    list exactly these; a test checks it). `status --no-pager`: no pager = no shell escape."""
+    unit = unit_name(service)
+    return [[SYSTEMCTL, "start", "--no-block", unit], [SYSTEMCTL, "stop", "--no-block", unit],
+            [SYSTEMCTL, "restart", "--no-block", unit], [SYSTEMCTL, "status", "--no-pager", unit]]
 
 State = Literal["running", "starting", "stopping", "stopped", "failed", "unknown"]
 
@@ -149,7 +164,8 @@ class SystemdBotControl(BotControl):
         self._run = run
 
     def _systemctl(self, *args: str, privileged: bool = True) -> Any:
-        command = (["sudo", "-n"] if self.use_sudo and privileged else []) + ["systemctl", *args, self.service]
+        command = (["sudo", "-n"] if self.use_sudo and privileged else []) + [SYSTEMCTL, *args,
+                                                                                 unit_name(self.service)]
         try:
             return self._run(command, capture_output=True, text=True, timeout=COMMAND_TIMEOUT, check=False)
         except (OSError, subprocess.SubprocessError) as exc:

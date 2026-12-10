@@ -1,67 +1,265 @@
 # Running AutoTrade AI on a Linux server (PAPER TRADING ONLY)
 
-Two systemd services:
+This guide moves the paper trader from your laptop to a small rented server (a
+"VPS") in India, step by step. You type commands in **PowerShell on your Windows
+laptop** and, after logging in with SSH, **on the server**. Each block says where.
 
-* `autotrade-bot` — the paper trader. Started every weekday at 08:45 IST by
-  `autotrade-bot.timer`; it stops by itself after 15:30 IST.
-* `autotrade-panel` — the control panel web page, reachable only through Tailscale.
+Nothing here can place real orders: the server runs exactly the same paper-only
+code as your laptop (`EXECUTION_MODE` only accepts `paper`).
 
-The steps below assume the project is in `/opt/autotrade_ai`, owned by a user
-called `autotrade`. If you use other names, change them in the files in `deploy/`.
+What runs on the server:
 
-## 1. Install
+| Name | What it does |
+|---|---|
+| `autotrade-bot.service` | the paper trader |
+| `autotrade-bot.timer` | starts the trader every weekday at **08:45 IST**; it stops by itself after 15:30 |
+| `autotrade-panel.service` | the control panel web page, reachable **only through Tailscale** |
+| `autotrade-healthcheck.timer` | every day at **08:40 IST** sends a Telegram "Server OK" (or "Server PROBLEM") |
+
+Safety nets:
+* **One trader per computer** (`logs/paper_trader.lock`).
+* **One computer per database**: the trader writes an "active host" record in
+  MongoDB (host name, PID, heartbeat every 30 s, expires after 2 minutes). If the
+  laptop and the server both try to trade, the second one refuses to start, prints
+  who is active and sends a Telegram alert.
+* **Safe updates**: `update.sh` tests a new version in a separate folder first and
+  only switches if every test passes.
+
+---
+
+## 1. Rent a VPS with a static IP in India
+
+Any provider with an **Indian data centre** (Mumbai, Bangalore, Chennai) and a
+**static (fixed) public IPv4 address** is fine, for example AWS Lightsail (Mumbai),
+DigitalOcean (Bangalore), Azure (Central India) or a local Indian provider.
+
+Choose:
+* **Ubuntu 24.04 LTS**
+* at least **2 GB RAM, 1 vCPU, 25 GB disk** (4 GB RAM is more comfortable)
+* a **static IP** (on AWS Lightsail: "Networking > Attach static IP"; on most others
+  the IP is fixed already - check that it does not change after a reboot)
+* log-in with an **SSH key** (recommended) or a password
+
+Why a static IP: MongoDB Atlas and your Angel One SmartAPI app only accept
+connections from IP addresses you list. If the IP changed, the trader could not
+connect.
+
+Write down the server's **public IP**, e.g. `203.0.113.25` (used below as `SERVER_IP`).
+
+## 2. Connect from Windows with SSH
+
+Windows 10/11 has SSH built in. In **PowerShell on your laptop**:
+
+```powershell
+# Only if you do not have a key yet (press Enter for the questions):
+ssh-keygen -t ed25519
+# Show the PUBLIC key to paste into the VPS provider's "SSH keys" page:
+Get-Content $env:USERPROFILE\.ssh\id_ed25519.pub
+
+# Log in (the user is "ubuntu" on most providers, sometimes "root"):
+ssh ubuntu@SERVER_IP
+```
+
+The first time, answer `yes` to the fingerprint question. You are now on the
+server: the prompt changes to something like `ubuntu@vps:~$`.
+
+## 3. Put the code where the server can get it (private GitHub repository)
+
+The server downloads the code with `git`. **Only code goes to GitHub, never
+`.env` or `config/settings.json`** (both are in `.gitignore`, and a test fails if a
+secret-looking value is ever committed).
+
+On your **laptop** (PowerShell, in the project folder), once:
+
+1. On github.com create a **private** repository, e.g. `autotrade_ai` (no README).
+2. Push your code:
+   ```powershell
+   git remote add origin git@github.com:YOUR_GITHUB_NAME/autotrade_ai.git
+   git push -u origin master
+   ```
+
+## 4. Run the setup script on the server
+
+Copy the setup script to the server (**PowerShell on the laptop**, project folder):
+
+```powershell
+scp deploy\setup_server.sh ubuntu@SERVER_IP:~/
+```
+
+Then on the **server**:
 
 ```bash
-sudo useradd --system --create-home autotrade
-sudo git clone <your repository> /opt/autotrade_ai
-sudo chown -R autotrade:autotrade /opt/autotrade_ai
-cd /opt/autotrade_ai
-sudo -u autotrade python3.13 -m venv .venv
-sudo -u autotrade .venv/bin/pip install -r requirements.txt
+sudo bash ~/setup_server.sh git@github.com:YOUR_GITHUB_NAME/autotrade_ai.git master
 ```
 
-Create `/opt/autotrade_ai/.env` with the SECRETS only (see `.env.example`), and make
-it readable only by the service user:
+The first run stops and prints a **deploy key** (a line starting with
+`ssh-ed25519`). On GitHub open your repository > **Settings > Deploy keys > Add
+deploy key**, paste it, leave **"Allow write access" OFF**, save. Run the same
+`sudo bash ~/setup_server.sh ...` command again.
+
+The script then:
+* sets the timezone to Asia/Kolkata and switches on NTP time sync
+* installs **Python 3.13** (from the "deadsnakes" package source). If that is not
+  possible it uses the newest Python on the server and **prints a clear warning
+  with the version it used** - tell me (Claude) if you see that
+* creates the user `autotrade`, puts the code in `/opt/autotrade`, creates `.venv`
+  and installs the requirements, creates `logs/` and `data_cache/`
+* installs the systemd services and timers, and the sudoers rule
+* installs Tailscale and a firewall (SSH open, everything else only via Tailscale)
+* enables the 08:45 bot timer, the 08:40 health-check timer and the panel
+
+It never starts the trader; the 08:45 timer does that on weekdays.
+
+## 5. Copy `.env` and `settings.json` with scp (never via git or chat)
+
+Your secrets travel **only** directly from your laptop to the server, encrypted by
+SSH. Never paste them into GitHub, e-mail, WhatsApp or a chat (including Claude).
+
+**PowerShell on the laptop**, in the project folder:
+
+```powershell
+scp .env ubuntu@SERVER_IP:~/autotrade.env
+scp config\settings.json ubuntu@SERVER_IP:~/autotrade.settings.json
+```
+
+**On the server**, move them into place, owned by `autotrade`, readable only by it:
 
 ```bash
-sudo -u autotrade cp .env.example .env      # then fill in the values
-sudo chmod 600 .env
+sudo install -m 600 -o autotrade -g autotrade ~/autotrade.env /opt/autotrade/.env
+sudo install -m 600 -o autotrade -g autotrade ~/autotrade.settings.json /opt/autotrade/config/settings.json
+rm ~/autotrade.env ~/autotrade.settings.json
 ```
 
-Non-secret settings go in `config/settings.json`. Copy
-`config/settings.example.json` to `config/settings.json`, or let the panel create it.
-Set `"panel_host"` to this server's Tailscale address (find it with `tailscale ip -4`):
+(Running `setup_server.sh` again also fixes the permissions to 600.)
 
-```json
-{ "panel_host": "100.x.y.z", "panel_port": 8501 }
+You do not need to change `panel_host` in `settings.json`: on the server the panel
+always listens on the server's Tailscale address.
+
+## 6. Tailscale on the server, your phone and your laptop
+
+Tailscale makes a private network between your own devices. The panel is only
+reachable inside it - not from the internet.
+
+1. Make a free account at tailscale.com.
+2. **Server**: `sudo tailscale up` - open the link it prints and log in.
+   `tailscale ip -4` shows the server's Tailscale address (`100.x.y.z`).
+3. **Laptop**: install "Tailscale" for Windows from tailscale.com, log in with the
+   same account.
+4. **Phone**: install the Tailscale app (Play Store / App Store), log in with the
+   same account.
+
+The panel starts by itself within a few seconds once Tailscale is up.
+
+## 7. Open the control panel
+
+On your laptop or phone (with Tailscale switched on) open:
+
+```
+http://100.x.y.z:8501
 ```
 
-## 2. Services
+(use the address from `tailscale ip -4`). For an extra password put
+`PANEL_PASSWORD=...` in `.env` (a hash from `scripts\hash_panel_password.py` is best)
+and copy `.env` again (step 5), then `sudo systemctl restart autotrade-panel`.
+
+The **Setup** page has two buttons: "Run setup checks" (logs in to Angel One and
+downloads a few candles) and "Run health check" (disk, memory, time sync,
+MongoDB, Angel One reachable without logging in, services).
+
+## 8. Allow the server's IP in MongoDB Atlas and Angel One
+
+**MongoDB Atlas** (cloud.mongodb.com): your project > **Network Access > Add IP
+Address** > enter `SERVER_IP` (the public IP from step 1) > Confirm. Keep your
+laptop's entry only as long as you still use the laptop.
+
+**Angel One SmartAPI** (smartapi.angelbroking.com > My Apps): open your app and
+add `SERVER_IP` to the allowed / static IP field, then save. If the app has no
+such field nothing needs to be done.
+
+Then test everything on the **server**:
 
 ```bash
-sudo cp deploy/systemd/autotrade-bot.service deploy/systemd/autotrade-bot.timer \
-        deploy/systemd/autotrade-panel.service /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now autotrade-bot.timer autotrade-panel.service
+cd /opt/autotrade
+sudo -u autotrade .venv/bin/python scripts/check_setup.py
+sudo -u autotrade .venv/bin/python scripts/healthcheck.py --telegram
 ```
 
-The panel starts and stops the bot with `sudo -n systemctl ...`. Allow exactly those
-commands with the rule in `deploy/sudoers-autotrade`:
+All lines should say PASS (WARN is OK), and Telegram shows "Server OK".
+
+## 9. Switch off the laptop's daily task once the server is live
+
+When the server has traded one full day correctly, stop the laptop from also
+starting at 08:45. **PowerShell on the laptop**, in the project folder:
+
+```powershell
+.\scripts\unregister_daily_task.ps1
+```
+
+(Even if you forget, the active-host lock refuses the second trader and sends a
+Telegram alert - but do not rely on that.)
+
+## 10. Everyday commands (on the server)
 
 ```bash
-sudo visudo -f /etc/sudoers.d/autotrade
+# Is everything OK?
+systemctl status autotrade-bot autotrade-panel --no-pager
+systemctl list-timers 'autotrade*'
+sudo -u autotrade /opt/autotrade/.venv/bin/python /opt/autotrade/scripts/healthcheck.py
+
+# Logs
+journalctl -u autotrade-bot -f                 # live (Ctrl+C to leave)
+journalctl -u autotrade-bot --since today
+journalctl -u autotrade-panel --since "1 hour ago"
+journalctl -u autotrade-healthcheck --since today
+ls /opt/autotrade/logs/                        # the trader's own log files
+
+# Start / stop by hand (the panel's buttons do the same)
+sudo systemctl start autotrade-bot
+sudo systemctl stop autotrade-bot              # graceful: final report, no restart
 ```
 
-Check where `systemctl` is with `which systemctl`; the sudoers file needs the full path.
+Restarts: exit code 0 (finished / stopped) and 3 (already running, or another
+computer is active) are never restarted. Exit code 4 (main loop stuck) and other
+errors are restarted after 2 minutes.
 
-## 3. Use
+## 11. Updating the code
 
-Open `http://<tailscale-address>:8501` on a device in your Tailscale network.
-For an extra password, put `PANEL_PASSWORD=...` in `.env`. You can make a hash with
-`.venv/bin/python scripts/hash_panel_password.py`.
+Push new commits from your laptop (`git push`), then on the **server**:
 
-* **Stop** writes `logs/stop_requested.flag` and runs `systemctl stop`. The trader
-  stops cleanly, writes its final report and exits with code 0 (no restart).
-* **Exit code 3** (already running) is never restarted. **Exit code 4** (main loop
-  stuck) and other errors are restarted after 2 minutes.
-* Bot logs are in `logs/`, and are also in `journalctl -u autotrade-bot`.
+```bash
+sudo bash /opt/autotrade/deploy/update.sh
+```
+
+It downloads the new version, installs its requirements and runs **all tests in a
+separate staging folder**. Only if every test passes does it switch
+`/opt/autotrade` to the new version and restart the panel. If anything fails it
+says why and **the old version keeps running** untouched.
+
+If the bot is running during market hours (09:00-15:30) it is not restarted: it
+picks up the new version at the next 08:45 start. To restart it now anyway
+(open paper positions are reloaded from MongoDB):
+`sudo bash /opt/autotrade/deploy/update.sh --restart-bot`.
+
+## 12. Rolling back to a previous version
+
+`update.sh` prints the previous commit at the end. To go back to it (or any other
+commit), on the **server**:
+
+```bash
+cd /opt/autotrade && sudo -u autotrade git log --oneline -10   # pick a commit
+sudo bash /opt/autotrade/deploy/update.sh --to 8785be3         # tested, then switched
+```
+
+The same rule applies: the older version is tested first and only used if its
+tests pass. The next normal `update.sh` (without `--to`) goes back to the newest
+version of the branch.
+
+## Files in this folder
+
+* `setup_server.sh` - one-time server setup (step 4); safe to run again
+* `update.sh` - safe update / rollback (steps 11-12)
+* `systemd/` - the services and timers
+* `sudoers-autotrade` - lets the panel user run ONLY
+  `systemctl start|stop|restart --no-block autotrade-bot.service` and
+  `systemctl status --no-pager autotrade-bot.service` as root - nothing else
+  (checked by `tests/test_deploy.py`)

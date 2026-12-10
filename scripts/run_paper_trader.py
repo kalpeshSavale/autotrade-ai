@@ -33,6 +33,10 @@ A full log is written to logs\\paper_trader_<date>.log.
 Robustness (10 Dec 2026 fixes):
   * only one trader at a time (logs\\paper_trader.lock); a second start exits with
     "already running, PID x" (exit code 3). `--is-running` only checks;
+  * only one MACHINE at a time per MongoDB database (the "active_host" record with a
+    2-minute heartbeat, autotrade/ops/host_lock.py): a second machine refuses to
+    start, sends a Telegram alert and exits with code 3;
+  * no console needed (systemd on Linux); QuickEdit handling only runs on Windows;
   * the console never blocks: QuickEdit is switched off and screen output goes
     through a queue (a click in the window can no longer freeze the trader);
   * every Angel One call has a time limit; MongoDB has short timeouts;
@@ -68,6 +72,7 @@ from autotrade.alerts.monitor import AlertMonitor, LoopWatchdog  # noqa: E402
 from autotrade.alerts.startup_state import collect_startup_state  # noqa: E402
 from autotrade.broker.rate_limit_breaker import RateLimitBreaker  # noqa: E402
 from autotrade.console import install_nonblocking_console, restore_console  # noqa: E402
+from autotrade.ops.host_lock import ActiveHostError, HostLock  # noqa: E402
 from autotrade.ops.stop_flag import (STOP_FLAG_NAME, StopFlag, StopRequested, StopWatcher,  # noqa: E402
                                      install_stop_signals)
 from autotrade.single_instance import (ALREADY_RUNNING_EXIT_CODE, AlreadyRunningError,  # noqa: E402
@@ -260,7 +265,8 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
         return 0
     if now >= market_close_at(now):
         print("The market has closed for today (after 15:30 IST).")
-        print("To see today's results run:  .\\.venv\\Scripts\\python.exe scripts\\daily_report.py")
+        python = ".\\.venv\\Scripts\\python.exe" if sys.platform == "win32" else ".venv/bin/python"
+        print(f"To see today's results run:  {python} scripts/daily_report.py")
         return 0
 
     # Telegram alerts (optional). Sending happens in a background thread.
@@ -283,6 +289,7 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
 
     client = mongo.create_client(settings)
     session = feed = live = retrier = executor = options = options_c3 = monitor = None
+    host_lock: HostLock | None = None
     recorder: RunRecorder | None = None
     watchdog: LoopWatchdog | None = None
     repos: Repositories | None = None
@@ -297,6 +304,17 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
             stop_reason, failed = "MongoDB unavailable at start-up", True
             return 1
         db = mongo.get_database(client, settings)
+        # Cross-machine guard: never two computers trading the same database.
+        host_lock = HostLock(db)
+        try:
+            host_lock.acquire()
+        except ActiveHostError as exc:
+            host_lock = None
+            stop_reason = f"refused: another machine ({exc.host}) is running the trader"
+            print(f"REFUSED: {exc}")
+            alerts.send("Trader NOT started: another machine is active", [str(exc)])
+            return ALREADY_RUNNING_EXIT_CODE
+        host_lock.start_heartbeat(on_lost=watcher.request)
         mongo.ensure_indexes(db)
         repos = guard.wrap(Repositories.from_db(db))
         reporter.audit_log = repos.audit_log
@@ -449,6 +467,8 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
             recorder.end(utc_now(), stop_reason, failed, retrier.pending if retrier is not None else [])
         if session is not None:
             session.logout()
+        if host_lock is not None:
+            host_lock.release()
         if repos is not None:
             final_report(repos, guard, executor, stop_reason,
                          options_tracks=[p.track for p in options_profiles])

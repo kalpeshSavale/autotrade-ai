@@ -1,5 +1,8 @@
-# AutoTrade AI control panel (web page). Listens on panel_host:panel_port from
-# config/settings.json - on the server set panel_host to the Tailscale address.
+# AutoTrade AI control panel (web page), PAPER TRADING ONLY.
+# --tailscale: listens on this server's Tailscale address and panel_port, never on all
+# interfaces. If Tailscale is not up yet it exits and systemd tries again in 10 s.
+# No NoNewPrivileges here: the panel needs "sudo -n" for the exact commands in
+# deploy/sudoers-autotrade (start/stop/restart/status of autotrade-bot.service only).
 [Unit]
 Description=AutoTrade AI control panel
 Wants=network-online.target tailscaled.service
@@ -8,9 +11,10 @@ After=network-online.target tailscaled.service
 [Service]
 Type=simple
 User=autotrade
-WorkingDirectory=/opt/autotrade_ai
+WorkingDirectory=/opt/autotrade
 Environment=PYTHONUNBUFFERED=1
-ExecStart=/opt/autotrade_ai/.venv/bin/python scripts/run_control_panel.py
+Environment=PYTHONIOENCODING=utf-8
+ExecStart=/opt/autotrade/.venv/bin/python scripts/run_control_panel.py --tailscale
 Restart=always
 RestartSec=10
 
