@@ -269,3 +269,17 @@ class SystemState(BaseModel):
     key: str
     value: Any = None
     updated_at: UtcDatetime = Field(default_factory=_now)
+
+
+class StatsExclusion(BaseModel):
+    """One trading day of one track left OUT of performance statistics (the data stays).
+
+    Used when a day's results are known to be wrong, e.g. because of a bug. Reports skip
+    these days by default and always say which days they skipped and why.
+    """
+
+    track: Track
+    date: str = Field(pattern=r"^\d{4}-\d{2}-\d{2}$")  # Indian trading date
+    reason: str = Field(min_length=1, max_length=300)
+    created_at: UtcDatetime = Field(default_factory=_now)
+    created_by: str = "system"

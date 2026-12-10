@@ -11,6 +11,8 @@ Run from the project folder (PowerShell):
     .\\.venv\\Scripts\\python.exe scripts\\options_report.py --from 2026-12-01 --to 2026-12-31
     .\\.venv\\Scripts\\python.exe scripts\\options_report.py --track options_c3
     .\\.venv\\Scripts\\python.exe scripts\\options_report.py --compare --from 2026-12-01
+Days listed in stats_exclusions are left out (the report says which and why);
+add --include-excluded to count them. See scripts\\stats_exclusions.py.
 It only reads MongoDB. Times are India time (IST).
 """
 
@@ -40,6 +42,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="options_c (default) or options_c3 (experiment without stop-loss)")
     parser.add_argument("--compare", action="store_true",
                         help="show options_c and options_c3 side by side")
+    parser.add_argument("--include-excluded", action="store_true",
+                        help="also count days marked as excluded from statistics")
     args = parser.parse_args(argv)
     first = args.first or ist_today()
     last = args.last or first
@@ -55,9 +59,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         repos = Repositories.from_db(mongo.get_database(client, settings))
         if args.compare:
-            print(format_comparison(build_comparison(repos, first, last)))
+            print(format_comparison(build_comparison(repos, first, last, args.include_excluded)))
         else:
-            print(format_options_report(build_options_report(repos, first, last, args.track)))
+            print(format_options_report(build_options_report(repos, first, last, args.track,
+                                                             args.include_excluded)))
     finally:
         client.close()
     return 0

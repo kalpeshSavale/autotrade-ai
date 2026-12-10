@@ -13,7 +13,7 @@ from typing import Any
 from pymongo import ASCENDING, DESCENDING
 
 from autotrade.db import mongo
-from autotrade.db.models import BatchStat, RunStart, StrategyVersion, TradingRun
+from autotrade.db.models import BatchStat, RunStart, StatsExclusion, StrategyVersion, TradingRun
 from autotrade.db.repo_base import Repository, to_document
 from autotrade.timeutils import ensure_utc
 
@@ -74,4 +74,38 @@ class BatchStatRepository(Repository[BatchStat]):
         return self._load_many(self.collection.find(query).sort("candle_end", ASCENDING))
 
 
-__all__ = ["BatchStatRepository", "RunRepository", "RunStart", "StrategyVersionRepository"]
+class StatsExclusionRepository(Repository[StatsExclusion]):
+    """Days (per track) left out of performance statistics. At most one entry per track and date.
+
+    Only reports read this. The trader itself (daily loss limit, trade counts) never does.
+    """
+
+    collection_name = mongo.STATS_EXCLUSIONS
+    model = StatsExclusion
+
+    def get(self, track: str, day: str) -> StatsExclusion | None:
+        return self._load(self.collection.find_one({"track": track, "date": day}))
+
+    def add(self, exclusion: StatsExclusion) -> bool:
+        """Insert it. False (and nothing changed) if that track and date are already excluded."""
+        result = self.collection.update_one({"track": exclusion.track, "date": exclusion.date},
+                                            {"$setOnInsert": to_document(exclusion)}, upsert=True)
+        return result.upserted_id is not None
+
+    def remove(self, track: str, day: str) -> StatsExclusion | None:
+        """Delete it and return what was deleted (None if it did not exist)."""
+        return self._load(self.collection.find_one_and_delete({"track": track, "date": day}))
+
+    def find(self, track: str | None = None, first_day: str | None = None,
+             last_day: str | None = None) -> list[StatsExclusion]:
+        query: dict[str, Any] = {}
+        if track is not None:
+            query["track"] = track
+        if first_day is not None or last_day is not None:
+            query["date"] = {**({"$gte": first_day} if first_day else {}),
+                             **({"$lte": last_day} if last_day else {})}
+        return self._load_many(self.collection.find(query).sort([("date", ASCENDING), ("track", ASCENDING)]))
+
+
+__all__ = ["BatchStatRepository", "RunRepository", "RunStart", "StatsExclusionRepository",
+           "StrategyVersionRepository"]

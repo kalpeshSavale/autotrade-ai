@@ -17,6 +17,7 @@ LOSS ATTRIBUTION (an estimate, checked in this order):
   6. other          futures moved in favour, IV did not drop, premium still fell
 Every number comes with its sample size; below MIN_TRADES trades a warning
 says the results are not yet meaningful.
+Days listed in stats_exclusions are left out by default (the report says which).
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ from datetime import date, timedelta
 from typing import Any
 
 from autotrade.db.models import OPTIONS_C3_TRACK, OPTIONS_TRACK, PaperTrade
+from autotrade.journal.exclusions import Exclusions, load_exclusions
 from autotrade.journal.report import Group, _day_bounds, _pct, _rs
 from autotrade.timeutils import IST
 
@@ -99,6 +101,7 @@ class OptionsReport:
     by_type: dict[str, Group] = field(default_factory=dict)
     by_hour: dict[int, Group] = field(default_factory=dict)
     by_dte: dict[str, Group] = field(default_factory=dict)
+    exclusions: Exclusions | None = None
 
     @property
     def losers(self) -> list[PaperTrade]:
@@ -120,10 +123,17 @@ def load_trades(repos: Any, first_day: date, last_day: date, track: str = OPTION
     return repos.paper_trades.find_between(start, end - timedelta(microseconds=1), track=track)
 
 
+def load_counted_trades(repos: Any, first_day: date, last_day: date, track: str,
+                        include_excluded: bool = False) -> tuple[list[PaperTrade], Exclusions]:
+    """The trades the statistics count (excluded days left out unless include_excluded)."""
+    excl = load_exclusions(repos, track, first_day, last_day, include=include_excluded)
+    return excl.keep(load_trades(repos, first_day, last_day, track), lambda t: t.exit_time), excl
+
+
 def build_options_report(repos: Any, first_day: date, last_day: date,
-                         track: str = OPTIONS_TRACK) -> OptionsReport:
-    trades = load_trades(repos, first_day, last_day, track)
-    report = OptionsReport(first_day=first_day, last_day=last_day, trades=trades, track=track)
+                         track: str = OPTIONS_TRACK, include_excluded: bool = False) -> OptionsReport:
+    trades, excl = load_counted_trades(repos, first_day, last_day, track, include_excluded)
+    report = OptionsReport(first_day=first_day, last_day=last_day, trades=trades, track=track, exclusions=excl)
     for t in trades:
         report.totals.add(t)
         report.by_exit.setdefault(t.exit_reason, Group()).add(t)
@@ -152,6 +162,9 @@ def format_options_report(r: OptionsReport) -> str:
     t = r.totals
     out = ["=" * 78, f"OPTIONS JOURNAL — {TRACK_NAMES.get(r.track, r.track)} — {days} (IST, paper trading)",
            "=" * 78]
+    note = r.exclusions.note() if r.exclusions else None
+    if note:
+        out.append(note)
     if t.trades < MIN_TRADES:
         out.append(f"WARNING: only {t.trades} closed trade(s) — fewer than {MIN_TRADES}. These numbers are "
                    f"NOT statistically meaningful yet; treat them as anecdotes.")

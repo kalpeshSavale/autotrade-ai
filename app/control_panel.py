@@ -4,7 +4,7 @@ Start it with scripts/run_control_panel.py (it reads the address and port from
 the settings: default http://127.0.0.1:8501; on the server the Tailscale address).
 
 Pages: Home (live status, refreshes every 15 s), Controls (start / stop / restart /
-kill switch), Settings (config/settings.json), Reports, Setup, Logs.
+kill switch), Settings (config/settings.json), Reports (incl. excluded days), Setup, Logs.
 
 Safety:
 * Paper only. EXECUTION_MODE is shown as locked and can never be changed here.
@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import sys
 import time
-from datetime import timedelta
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -33,8 +33,9 @@ from autotrade.panel import context as panel_context  # noqa: E402
 from autotrade.panel import auth as panel_auth  # noqa: E402
 from autotrade.panel.auth import password_required, verify_password  # noqa: E402
 from autotrade.panel.logs_view import redact, stall_dumps, tail, todays_logs  # noqa: E402
+from autotrade.journal.exclusions import ExclusionError, add_exclusion, remove_exclusion  # noqa: E402
 from autotrade.panel.report_tables import (TRACKS, comparison_tables, daily_rows,  # noqa: E402
-                                           journal_tables, trade_rows)
+                                           exclusion_list, exclusion_notes, journal_tables, trade_rows)
 from autotrade.panel.settings_form import (DISPLAY_ONLY, GROUPS, STRATEGY_GROUP, field_spec,  # noqa: E402
                                            range_text)
 from autotrade.panel.settings_service import apply_changes, move_env_settings  # noqa: E402
@@ -368,6 +369,11 @@ def table(rows: list[dict[str, Any]], empty: str = "-") -> None:
         st.write(empty)
 
 
+def show_notes(notes: list[str]) -> None:
+    for note in notes:
+        st.info(safe(note))
+
+
 def page_reports(ctx: Any) -> None:
     st.header("Reports")
     if ctx.repos is None:
@@ -377,10 +383,15 @@ def page_reports(ctx: Any) -> None:
     picked = st.date_input("Dates (IST)", value=(today - timedelta(days=7), today), max_value=today,
                            key="report_dates")
     first, last = (picked if isinstance(picked, (tuple, list)) and len(picked) == 2 else (today, today))
-    daily, trades, journal, compare = st.tabs(["Daily", "Trades", "Journal", "Options c vs c3"])
+    include = st.toggle("Include excluded days", key="include_excluded",
+                        help="Days marked as excluded (see the 'Excluded days' tab) are normally left out "
+                             "of every statistic. Switch on to count them anyway.")
+    daily, trades, journal, compare, excluded = st.tabs(
+        ["Daily", "Trades", "Journal", "Options c vs c3", "Excluded days"])
     try:
         with daily:
-            rows = daily_rows(ctx.repos, first, last)
+            show_notes(exclusion_notes(ctx.repos, first, last, include_excluded=include))
+            rows = daily_rows(ctx.repos, first, last, include_excluded=include)
             table(rows, "No activity in this period.")
             if rows:
                 totals: dict[str, float] = {}
@@ -389,20 +400,74 @@ def page_reports(ctx: Any) -> None:
                 st.markdown("**Net P&L in this period:** " + " · ".join(
                     f"{t}: {rupees(v)}" for t, v in totals.items()))
         with trades:
-            table(trade_rows(ctx.repos, first, last), "No closed trades in this period.")
+            show_notes(exclusion_notes(ctx.repos, first, last, include_excluded=include))
+            table(trade_rows(ctx.repos, first, last, include_excluded=include), "No closed trades in this period.")
         with journal:
             track = st.selectbox("Track", TRACKS, key="journal_track")
-            for title, rows in journal_tables(ctx.repos, first, last, track).items():
+            show_notes(exclusion_notes(ctx.repos, first, last, [track], include))
+            for title, rows in journal_tables(ctx.repos, first, last, track, include).items():
                 st.markdown(f"**{title.capitalize()}**")
                 table(rows)
         with compare:
             st.caption("options_c3 = EXPERIMENT (no stop-loss, target or daily limit; paper only). "
                        "Never use these results for live trading rules without a separate review.")
-            for title, rows in comparison_tables(ctx.repos, first, last).items():
+            show_notes(exclusion_notes(ctx.repos, first, last, ["options_c", "options_c3"], include))
+            for title, rows in comparison_tables(ctx.repos, first, last, include).items():
                 st.markdown(f"**{title.capitalize()}**")
                 table(rows)
+        with excluded:
+            manage_exclusions(ctx, today)
     except Exception as exc:  # noqa: BLE001
         st.error(f"Report failed: {short_error(exc)}")
+
+
+def manage_exclusions(ctx: Any, today: date) -> None:
+    """List, add and remove excluded days. Nothing is deleted from the trade data."""
+    st.caption("An excluded day stays in the database but is left out of all statistics (journal, options, "
+               "comparison, this panel). Use it for days whose results are known to be wrong, e.g. a bug. "
+               "Every change is written to the audit log. The bot itself never reads this list.")
+    message = st.session_state.pop("exclusion_message", None)
+    if message:
+        st.success(safe(message))
+    table(exclusion_list(ctx.repos), "No excluded days.")
+
+    with st.container(border=True):
+        st.markdown("**Exclude a day**")
+        track = st.selectbox("Track", TRACKS, key="excl_track")
+        day = st.date_input("Trading day (IST)", value=today, max_value=today, key="excl_date")
+        reason = st.text_input("Reason (required, shown on every report)", key="excl_reason")
+        ok = confirmed(f"Yes, leave {track} {day:%d %b %Y} out of the statistics", "excl_confirm_add")
+        if st.button("Exclude this day", disabled=not (ok and reason.strip()), key="excl_add"):
+            try:
+                add_exclusion(ctx.repos, track, day, reason, actor="control_panel", today=today)
+            except ExclusionError as exc:
+                st.error(safe(exc))
+                return
+            text = f"Statistics: {track} {day:%d %b %Y} is now EXCLUDED ({' '.join(reason.split())})."
+            tell(ctx, text + " Data kept; reports skip this day.")
+            st.session_state["exclusion_message"] = text
+            st.rerun()
+
+    current = ctx.repos.stats_exclusions.find()
+    if not current:
+        return
+    with st.container(border=True):
+        st.markdown("**Count a day again**")
+        labels = [f"{x.track} {x.date} ({x.reason})" for x in current]
+        index = st.selectbox("Excluded day", range(len(labels)), format_func=lambda i: labels[i],
+                             key="excl_pick")
+        chosen = current[index]
+        ok = confirmed(f"Yes, count {chosen.track} {chosen.date} in the statistics again", "excl_confirm_remove")
+        if st.button("Remove the exclusion", disabled=not ok, key="excl_remove"):
+            try:
+                remove_exclusion(ctx.repos, chosen.track, date.fromisoformat(chosen.date), actor="control_panel")
+            except ExclusionError as exc:
+                st.error(safe(exc))
+                return
+            text = f"Statistics: {chosen.track} {chosen.date} is counted again (exclusion removed)."
+            tell(ctx, text)
+            st.session_state["exclusion_message"] = text
+            st.rerun()
 
 
 # ---------------------------------------------------------------- Setup

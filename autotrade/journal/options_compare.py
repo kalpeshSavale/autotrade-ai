@@ -7,6 +7,8 @@ worst day, expectancy, total charges, net P&L, exit reasons, average time in
 trade and MAE (the worst move against the trade while it was open).
 Every number shows its sample size; below MIN_TRADES trades per track a
 warning says the comparison is not meaningful yet.
+Days listed in stats_exclusions are left out per track by default (the report
+says which).
 
 options_c3 is a PAPER experiment: never use these numbers as the basis for
 live trading rules without a separate review.
@@ -15,12 +17,13 @@ live trading rules without a separate review.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
 from autotrade.db.models import OPTIONS_C3_TRACK, OPTIONS_TRACK, PaperTrade
-from autotrade.journal.options_report import EXIT_LABELS, MIN_TRADES, load_trades
+from autotrade.journal.exclusions import Exclusions
+from autotrade.journal.options_report import EXIT_LABELS, MIN_TRADES, load_counted_trades
 from autotrade.journal.report import Group, _pct, _rs
 from autotrade.timeutils import IST
 
@@ -32,6 +35,7 @@ SHORT_NAMES = {OPTIONS_TRACK: "options_c (SL)", OPTIONS_C3_TRACK: "options_c3 (n
 class TrackStats:
     track: str
     trades: list[PaperTrade]
+    exclusions: Exclusions | None = field(default=None, compare=False)
 
     @property
     def group(self) -> Group:
@@ -85,10 +89,23 @@ class Comparison:
     stats: dict[str, TrackStats]
 
 
-def build_comparison(repos: Any, first_day: date, last_day: date) -> Comparison:
-    return Comparison(first_day, last_day,
-                      {track: TrackStats(track, load_trades(repos, first_day, last_day, track))
-                       for track in COMPARED})
+def build_comparison(repos: Any, first_day: date, last_day: date, include_excluded: bool = False) -> Comparison:
+    stats = {}
+    for track in COMPARED:
+        trades, excl = load_counted_trades(repos, first_day, last_day, track, include_excluded)
+        stats[track] = TrackStats(track, trades, excl)
+    return Comparison(first_day, last_day, stats)
+
+
+def exclusion_notes(c: Comparison) -> list[str]:
+    """One 'options_c (SL) — Excluded: ...' line per track that has excluded days."""
+    notes = []
+    for track in COMPARED:
+        excl = c.stats[track].exclusions
+        note = excl.note() if excl else None
+        if note:
+            notes.append(f"{SHORT_NAMES[track]} — {note}")
+    return notes
 
 
 def _cell(value: Any) -> str:
@@ -102,6 +119,7 @@ def format_comparison(c: Comparison) -> str:
     out = ["=" * 78, f"OPTIONS COMPARISON — options_c vs options_c3 — {days} (IST, paper trading)",
            "options_c3 = EXPERIMENT: no stop-loss, no target, no daily limit, paper only.",
            "Never use these results for live trading rules without a separate review.", "=" * 78]
+    out += exclusion_notes(c)
     for s in (a, b):
         n = len(s.trades)
         if n < MIN_TRADES:

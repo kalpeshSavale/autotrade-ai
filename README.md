@@ -141,12 +141,30 @@ Then open http://127.0.0.1:8501 in a browser on the same PC. Its pages are:
   `scripts\start_trading_day.ps1` in a new window. Stop is graceful.
 * **Settings** — forms per track. Every change is written to the audit log and sent
   as a Telegram message.
-* **Reports**, **Setup** (setup checks, public IP for Atlas) and **Logs** (redacted
-  logs and stall dumps).
+* **Reports** (daily, trades, journal, options c vs c3, excluded days), **Setup** (setup
+  checks, public IP for Atlas) and **Logs** (redacted logs and stall dumps).
 
 The panel never shows secrets. Optional password: put
 `PANEL_PASSWORD=<hash from scripts\hash_panel_password.py>` in `.env`.
 For the Linux server (systemd + Tailscale), see `deploy/README.md`.
+
+## Excluding a day from the statistics
+
+If a day's results are known to be wrong (e.g. a bug), exclude that day for that track
+instead of deleting trades. The data stays in MongoDB (`stats_exclusions` only lists the
+days); the journal, options, comparison and panel reports skip it and print
+`Excluded: <dates> (<reason>)`. Add `--include-excluded` to a report script, or switch on
+"Include excluded days" in the panel, to count it anyway. The bot itself never reads this
+list (the daily loss limit is unchanged). Add or remove days on the panel's Reports page
+→ "Excluded days" (with confirmation), or:
+
+```powershell
+.\.venv\Scripts\python.exe scripts\stats_exclusions.py list
+.\.venv\Scripts\python.exe scripts\stats_exclusions.py add equity_a 2026-12-09 "reason"
+.\.venv\Scripts\python.exe scripts\stats_exclusions.py remove equity_a 2026-12-09
+```
+
+Every change is written to the audit log (`stats_exclusion.added` / `.removed`).
 
 ## Safety design
 

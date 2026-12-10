@@ -5,6 +5,8 @@ Run from the project folder (PowerShell):
     .\\.venv\\Scripts\\python.exe scripts\\journal_report.py                                  # today, both tracks
     .\\.venv\\Scripts\\python.exe scripts\\journal_report.py --from 2026-12-01 --to 2026-12-09
     .\\.venv\\Scripts\\python.exe scripts\\journal_report.py --from 2026-12-01 --track equity_a
+Days listed in stats_exclusions are left out (the report says which and why);
+add --include-excluded to count them. See scripts\\stats_exclusions.py.
 It only reads MongoDB. All times are shown in India time (IST).
 """
 
@@ -33,6 +35,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--to", dest="last", type=date.fromisoformat, default=None,
                         help="last trading date YYYY-MM-DD (default: same as --from)")
     parser.add_argument("--track", choices=sorted(TRACKS), default="all")
+    parser.add_argument("--include-excluded", action="store_true",
+                        help="also count days marked as excluded from statistics")
     args = parser.parse_args(argv)
     first = args.first or ist_today()
     last = args.last or (first if args.first else ist_today())
@@ -47,7 +51,8 @@ def main(argv: list[str] | None = None) -> int:
     client = mongo.create_client(settings)
     try:
         repos = Repositories.from_db(mongo.get_database(client, settings))
-        parts = [format_journal_report(build_journal_report(repos, first, last, track))
+        parts = [format_journal_report(build_journal_report(repos, first, last, track,
+                                                           args.include_excluded))
                  for track in TRACKS[args.track]]
         print("\n\n".join(parts))
     finally:

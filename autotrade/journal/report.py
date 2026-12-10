@@ -5,6 +5,9 @@ loss, expectancy per trade, charges, net P&L, results by hour of day (IST) and
 by symbol, and the average MFE/MAE. Works on old records too: anything a
 record does not have (e.g. MFE/MAE on trades saved before the journal) is
 simply left out of that average, and the report says how many records had it.
+
+Days listed in stats_exclusions for the track are left out by default (the report
+says which and why); include_excluded=True counts them again.
 """
 
 from __future__ import annotations
@@ -15,6 +18,7 @@ from datetime import date, datetime, time, timedelta
 from typing import Any, Iterable
 
 from autotrade.db.models import EQUITY_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, OPTIONS_TRACKS, PaperTrade, Signal
+from autotrade.journal.exclusions import Exclusions, load_exclusions
 from autotrade.timeutils import IST, UTC
 
 TRACK_TITLES = {EQUITY_TRACK: "EQUITY (Track A)", OPTIONS_TRACK: "NIFTY OPTIONS (Track C)",
@@ -83,6 +87,7 @@ class JournalReport:
     totals: Group = field(default_factory=Group)
     by_hour: dict[int, Group] = field(default_factory=dict)
     by_symbol: dict[str, Group] = field(default_factory=dict)
+    exclusions: Exclusions | None = None
 
     @property
     def outcomes(self) -> Counter[str]:
@@ -125,14 +130,19 @@ def group_key(trade: PaperTrade) -> str:
 
 
 def build_journal_report(repos: Any, first_day: date, last_day: date,
-                         track: str = EQUITY_TRACK) -> JournalReport:
+                         track: str = EQUITY_TRACK, include_excluded: bool = False) -> JournalReport:
     start, end = _day_bounds(first_day, last_day)
     last_moment = end - timedelta(microseconds=1)
-    trades = repos.paper_trades.find_between(start, last_moment, track=track)
-    report = JournalReport(
-        track=track, first_day=first_day, last_day=last_day,
-        signals=repos.signals.find_between(start, last_moment, track=track), trades=trades,
-        entries=repos.paper_orders.count_entries_between(start, end, track=track))
+    excl = load_exclusions(repos, track, first_day, last_day, include=include_excluded)
+    trades = excl.keep(repos.paper_trades.find_between(start, last_moment, track=track), lambda t: t.exit_time)
+    signals = excl.keep(repos.signals.find_between(start, last_moment, track=track), lambda s: s.timestamp)
+    entries = repos.paper_orders.count_entries_between(start, end, track=track)
+    for day in excl.days:
+        if excl.skips(day):
+            day_start, day_end = _day_bounds(day, day)
+            entries -= repos.paper_orders.count_entries_between(day_start, day_end, track=track)
+    report = JournalReport(track=track, first_day=first_day, last_day=last_day, signals=signals,
+                           trades=trades, entries=entries, exclusions=excl)
     for trade in trades:
         report.totals.add(trade)
         hour = trade.entry_time.astimezone(IST).hour
@@ -165,6 +175,9 @@ def format_journal_report(r: JournalReport) -> str:
         f"{r.first_day:%d %b %Y} to {r.last_day:%d %b %Y}"
     t = r.totals
     out = ["=" * 76, f"TRADE JOURNAL — {title} — {days} (times IST, paper trading)", "=" * 76]
+    note = r.exclusions.note() if r.exclusions else None
+    if note:
+        out.append(note)
 
     outcomes = r.outcomes
     out += ["SIGNALS", f"  Signals        : {len(r.signals)}",

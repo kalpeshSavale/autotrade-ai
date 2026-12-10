@@ -28,6 +28,8 @@ SYSTEM_STATE = "system_state"
 STRATEGY_VERSIONS = "strategy_versions"
 RUNS = "runs"
 BATCH_STATS = "batch_stats"
+# Days left out of performance statistics (per track)
+STATS_EXCLUSIONS = "stats_exclusions"
 
 CLIENT_OPTIONS: dict[str, Any] = {
     "appname": "autotrade-ai",
@@ -87,6 +89,7 @@ INDEXES: list[tuple[str, list[tuple[str, int]], dict[str, Any]]] = [
     (BATCH_STATS, [("candle_end", DESCENDING), ("track", ASCENDING)], {"name": "time_track"}),
     (BATCH_STATS, [("run_id", ASCENDING)], {"name": "run"}),
     (BATCH_STATS, [("strategy_version_id", ASCENDING), ("candle_end", DESCENDING)], {"name": "version_time"}),
+    (STATS_EXCLUSIONS, [("track", ASCENDING), ("date", ASCENDING)], {"unique": True, "name": "uniq_track_date"}),
 ]
 
 
