@@ -144,6 +144,8 @@ class OptionsTrack:
         self.candles_processed = 0
         self.signals_today = 0
         self.journal = TradeJournal(repos)  # replaced by the runner's (run + strategy version)
+        # Futures candles still downloading in the background (start-up gap): no entries until in.
+        self.gap_fill: Any = None
 
     # ------------------------------------------------------------ start-up
 
@@ -193,6 +195,32 @@ class OptionsTrack:
         self.history = self._tidy(frame)
         return len(self.history)
 
+    def fill_gap_in_background(self, filler: Any) -> None:
+        """Start a BackgroundGapFill (options/startup_wait.py); step() merges its candles."""
+        self.gap_fill = filler
+        filler.start()
+
+    def _apply_gap_fill(self) -> None:
+        """Main loop only: merge the background download into the history."""
+        if self.gap_fill is None:
+            return
+        frame = self.gap_fill.take()
+        if frame is None:
+            return
+        self.gap_fill = None
+        if not frame.empty:
+            frame = frame[CANDLE_COLUMNS].copy()
+            frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
+            # Live candles (already in the history) win over downloaded ones of the same time.
+            self.history = self._tidy(pd.concat([frame, self.history], ignore_index=True)
+                                      .drop_duplicates(subset="timestamp", keep="last"))
+            try:
+                self.repos.candles.upsert_dataframe(self.future_symbol, frame)
+            except DatabaseUnavailable:
+                pass
+        self.reporter.info(f"{self.tag}: futures gap filled in the background ({len(frame)} candle(s); "
+                           f"{len(self.history)} in history). New entries allowed again.")
+
     def subscribe(self) -> None:
         """Futures + index (QUOTE) now; strikes once the spot price is known."""
         if self.feed is None:
@@ -229,6 +257,7 @@ class OptionsTrack:
 
     def step(self, now: datetime) -> None:
         now = ensure_utc(now)
+        self._apply_gap_fill()
         for agg in self.aggregator.close_due(now):
             self._on_candle(agg.candle, partial=agg.partial)
         if self._next_kill_check is None or now >= self._next_kill_check:
@@ -320,6 +349,8 @@ class OptionsTrack:
             return f"options track stopped for today: {self.stopped_reason}"
         if self.risk.manual_kill_switch_active():
             return "manual kill switch is ON (system_state.kill_switch)"
+        if self.gap_fill is not None:
+            return "futures history is still being filled in the background (rate limit)"
         if not self.risk.database_ok():
             return "MongoDB is unavailable: new entries are blocked"
         if not self.risk.loop_ok():

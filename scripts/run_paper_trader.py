@@ -102,6 +102,7 @@ from autotrade.journal.runs import RunRecorder  # noqa: E402
 from autotrade.journal.versions import build_version, git_commit  # noqa: E402
 from autotrade.options.profiles import OPTIONS_C, OPTIONS_C2, OPTIONS_C3, OptionsProfile  # noqa: E402
 from autotrade.options.setup import build_options_track  # noqa: E402
+from autotrade.options.startup_wait import RateLimitWait  # noqa: E402
 from autotrade.reports.daily_report import (build_daily_report, format_daily_report,  # noqa: E402
                                             format_memory_summary)
 from autotrade.db.models import EQUITY_TRACK  # noqa: E402
@@ -397,9 +398,14 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
         # OPTIONS PAPER TRACKS: same login and websocket. Each one is started in its own
         # try/except: if one fails, only a warning is printed and everything else runs.
         history = None
+        # A rate-limit pause during the options warm-up is waited out (max 10 min, ONE
+        # Telegram message for all tracks); it never switches a track off.
+        options_wait = RateLimitWait(say=reporter.warning, alert=alerts.send,
+                                     check=watcher.raise_if_stopped)
         for profile in options_profiles:
             started = start_options_track(profile, settings, repos, scrip_rows, fetcher, session,
-                                          feed, alerts, reporter, recorder, journal, history)
+                                          feed, alerts, reporter, recorder, journal, history,
+                                          waiter=options_wait)
             if started is None:
                 continue
             history = started.track.history  # the next options track reuses these futures candles
@@ -507,13 +513,14 @@ def exit_after_stall(reason: str, alerts: AlertManager, notifier: object, guard:
 def start_options_track(profile: OptionsProfile, settings: object, repos: Repositories,
                         scrip_rows: list, fetcher: CandleFetcher, session: object, feed: object,
                         alerts: AlertManager, reporter: EventReporter, recorder: RunRecorder,
-                        journal: object, history: object = None) -> object:
+                        journal: object, history: object = None, waiter: object = None) -> object:
     """Build one options paper track (options_c, options_c2 or the options_c3 experiment).
     Returns its IsolatedTrack, or None if it could not start (a warning is shown)."""
     try:
         isolated = build_options_track(settings, repos, scrip_rows, fetcher,  # type: ignore[arg-type]
                                        session.gateway, feed, utc_now(),  # type: ignore[attr-defined]
-                                       profile=profile, history=history)  # type: ignore[arg-type]
+                                       profile=profile, history=history,  # type: ignore[arg-type]
+                                       waiter=waiter)  # type: ignore[arg-type]
         isolated.reporter.listeners.append(alerts.on_report)
         track = isolated.track
         track.journal, track.executor.run_id = journal, journal.run_id  # type: ignore[attr-defined]
@@ -525,6 +532,8 @@ def start_options_track(profile: OptionsProfile, settings: object, repos: Reposi
             "lot_size": track.universe.lot_size, "stop_loss": profile.use_stops or profile is OPTIONS_C2,
             "daily_limit": profile.use_daily_limit, "capital": track.capital, **({"exits": exits} if exits else {})})
         return isolated
+    except StopRequested:
+        raise  # a stop while waiting for the rate limit is not a track error
     except Exception as exc:
         logging.getLogger(__name__).exception("%s track could not start", profile.tag)
         reporter.warning(f"{profile.tag} track could not start ({short_error(exc)}); "

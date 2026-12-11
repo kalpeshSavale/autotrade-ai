@@ -5,6 +5,14 @@ can't start (scrip master problem, no futures history, ...), a warning is
 printed and the EQUITY track starts as normal. options_c, options_c2 and the
 options_c3 EXPERIMENT are built by separate calls with separate try/excepts, so
 one of them failing never stops the others.
+
+Angel One's history rate limit is NOT a reason to give up (11 Dec 2026 fix):
+* MongoDB already has enough futures candles -> the track starts at once and
+  the missing candles are downloaded in the background (no new entries until
+  they are in);
+* otherwise the download is retried after the rate-limit pause, for at most
+  10 minutes (RateLimitWait); after that the track still starts and keeps
+  filling in the background. Only a REAL error stops a track from starting.
 """
 
 from __future__ import annotations
@@ -17,17 +25,20 @@ import pandas as pd
 
 from autotrade.config import Settings
 from autotrade.data.candles import CandleFetcher
-from autotrade.data.warmup import LOOKBACK_CALENDAR_DAYS, load_warmup
+from autotrade.data.warmup import (LOOKBACK_CALENDAR_DAYS, MIN_CANDLES_FULL_DAY, load_warmup, missing_from,
+                                   select_warmup)
 from autotrade.db.guard import DatabaseUnavailable
 from autotrade.db.repositories import Repositories
 from autotrade.engine.catch_up import HOLIDAYS_KEY
+from autotrade.engine.market_hours import market_close_at
 from autotrade.engine.reporter import EventReporter
 from autotrade.options.contracts import Contract, build_universe
 from autotrade.options.isolation import IsolatedTrack
 from autotrade.options.profiles import OPTIONS_C, OPTIONS_C2, OptionsProfile
 from autotrade.options.track import OptionsTrack
+from autotrade.options.startup_wait import BackgroundGapFill, RateLimitTimeout, RateLimitWait, gap_load
 from autotrade.options.track_c2 import OptionsC2Track
-from autotrade.timeutils import ensure_utc, ist_today
+from autotrade.timeutils import IST, ensure_utc, ist_today, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -59,14 +70,20 @@ def build_options_track(
     now: datetime,
     profile: OptionsProfile = OPTIONS_C,
     history: pd.DataFrame | None = None,
+    waiter: RateLimitWait | None = None,
+    clock: Any = None,
 ) -> IsolatedTrack:
-    """`history`: futures candles already loaded by the other options track (saves a download)."""
+    """`history`: futures candles already loaded by the other options track (saves a download).
+    `waiter`: shared by all options tracks of one start (one Telegram message)."""
     now = ensure_utc(now)
+    clock = clock or utc_now
+    waiter = waiter or RateLimitWait()
     if profile.off_for_day_on_error:
         _refuse_if_switched_off_today(repos, profile, now)
     reporter = EventReporter(repos.audit_log, event_prefix=profile.event_prefix)
+    holidays = _holidays(repos)
     universe = build_universe(scrip_rows, ist_today(now), settings.options_underlying,
-                              settings.options_futures_roll_days, _holidays(repos))
+                              settings.options_futures_roll_days, holidays)
     track_class = OptionsC2Track if profile is OPTIONS_C2 else OptionsTrack
     track = track_class(settings, repos, universe, reporter, feed=feed,
                         spot_fallback=index_ltp_fallback(gateway, universe.index), started_at=now,
@@ -75,11 +92,30 @@ def build_options_track(
         track.load_history(history)
         reporter.info(f"{profile.tag} warm-up: {len(track.history)} candles of {universe.future.trading_symbol} "
                       f"(shared with the other options track)")
+        gap_from = missing_from(track.history, now, holidays=holidays)
     else:
-        _warm_up(track, repos, fetcher, reporter, now)
+        gap_from = _warm_up(track, repos, fetcher, reporter, now, holidays, waiter, clock)
     track.start(now)
+    if gap_from is not None:
+        start_gap_fill(track, fetcher, gap_from, now, clock)
     track.subscribe()
     return isolate(track, reporter, repos, profile)
+
+
+def _seconds_left(fetcher: CandleFetcher):
+    breaker = getattr(fetcher, "breaker", None)
+    return breaker.seconds_left if breaker is not None else (lambda: 0.0)
+
+
+def start_gap_fill(track: OptionsTrack, fetcher: CandleFetcher, gap_from: datetime, now: datetime,
+                   clock: Any = utc_now) -> None:
+    """Fill the futures history from `gap_from` in the background (no entries until done)."""
+    future = track.universe.future.instrument()
+    filler = BackgroundGapFill(gap_load(fetcher, future, gap_from), gap_from, stop_at=market_close_at(now),
+                               seconds_left=_seconds_left(fetcher), clock=clock)
+    track.fill_gap_in_background(filler)
+    track.reporter.info(f"{track.tag}: futures candles from {gap_from.astimezone(IST):%d %b %H:%M} IST are "
+                        f"downloaded in the background; no new entries until they are in")
 
 
 def isolate(track: OptionsTrack, reporter: EventReporter, repos: Repositories,
@@ -103,15 +139,42 @@ def _refuse_if_switched_off_today(repos: Repositories, profile: OptionsProfile, 
 
 
 def _warm_up(track: OptionsTrack, repos: Repositories, fetcher: CandleFetcher,
-             reporter: EventReporter, now: datetime) -> None:
+             reporter: EventReporter, now: datetime, holidays: set[date],
+             waiter: RateLimitWait, clock: Any) -> datetime | None:
+    """Load the futures history. Returns the time from which candles must still be
+    filled in the background (None = complete)."""
     future = track.universe.future.instrument()
     try:
         stored = repos.candles.find_dataframe(future.symbol, now - timedelta(days=LOOKBACK_CALENDAR_DAYS), now)
     except DatabaseUnavailable:
         stored = None
-    load = load_warmup(stored if stored is not None else pd.DataFrame(), fetcher, future, now)
+    stored = stored if stored is not None else pd.DataFrame()
+    gap_from = missing_from(stored, now, holidays=holidays) if not stored.empty else None
+    usable = select_warmup(stored, now) if not stored.empty else stored
+    enough = max(track.strategy.config.required_bars, MIN_CANDLES_FULL_DAY)
+    if not stored.empty and (gap_from is None or len(usable) >= enough):
+        # MongoDB has enough: start NOW, any gap is filled in the background.
+        track.load_history(usable)
+        reporter.info(f"{track.tag} warm-up: {len(usable)} candles of {future.symbol} from MongoDB"
+                      + (" (the rest follows in the background)" if gap_from is not None else ""))
+        return gap_from
+    try:
+        load = waiter.run(lambda: load_warmup(stored, fetcher, future, now, holidays=holidays),
+                          track.tag, _seconds_left(fetcher))
+    except RateLimitTimeout as exc:
+        # Still rate-limited after 10 minutes: start anyway with what MongoDB has; the
+        # rest comes in the background. The track is NOT switched off.
+        track.load_history(usable)
+        reporter.warning(f"{track.tag} warm-up: {exc}. Starting with {len(usable)} candles from MongoDB; "
+                         f"the rest is downloaded in the background (no new entries until then)")
+        return gap_from or ensure_utc(now) - timedelta(days=LOOKBACK_CALENDAR_DAYS)
     if not load.downloaded.empty:
         repos.candles.upsert_dataframe(future.symbol, load.downloaded)
     track.load_history(load.frame)
     reporter.info(f"{track.tag} warm-up: {len(load.frame)} candles of {future.symbol} "
                   f"({load.from_db} from MongoDB, {len(load.downloaded)} downloaded)")
+    if waiter.waits:  # we waited: candles that closed meanwhile come in the background
+        later = ensure_utc(clock())
+        if ist_today(later) == ist_today(now):
+            return missing_from(track.history, later, holidays=holidays)
+    return None

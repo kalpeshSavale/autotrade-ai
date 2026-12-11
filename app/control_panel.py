@@ -29,6 +29,7 @@ from autotrade.alerts.manager import track_label  # noqa: E402
 from autotrade.config import SECRET_SETTINGS, Settings  # noqa: E402
 from autotrade.log_redaction import redact_text, short_error  # noqa: E402
 from autotrade.ops.bot_control import BotControlError  # noqa: E402
+from autotrade.options import reenable  # noqa: E402
 from autotrade.panel import context as panel_context  # noqa: E402
 from autotrade.panel import auth as panel_auth  # noqa: E402
 from autotrade.panel.auth import password_required, verify_password  # noqa: E402
@@ -203,6 +204,8 @@ def page_controls(ctx: Any) -> None:
         if st.button("⟳ Restart", disabled=not ok, key="restart"):
             bot_action(ctx, "restart")
 
+    reenable_box(ctx)
+
     with st.container(border=True):
         st.markdown("**Manual kill switch** — closes ALL open paper positions at the latest price and "
                     "takes no new trades on any track until it is switched off. The running bot "
@@ -228,6 +231,38 @@ def page_controls(ctx: Any) -> None:
             tell(ctx, f"Manual kill switch {'OFF' if active else 'ON'} (control panel)"
                       + (f": {reason}" if reason else ""))
             st.success(f"Kill switch is now {'OFF' if active else 'ON'}.")
+
+
+def reenable_box(ctx: Any) -> None:
+    """Clear today's "switched off after an error" state of one options track."""
+    with st.container(border=True):
+        st.markdown("**Re-enable track for today** — clears ONLY the \"switched off after an error\" "
+                    "state of one options track. Refused if the kill switch is ON, the track's daily "
+                    "loss limit fired today, or it was a safety error. Restart the bot afterwards.")
+        if ctx.repos is None:
+            st.warning(f"MongoDB not connected ({safe(ctx.db_error)}); nothing can be re-enabled.")
+            return
+        track = st.selectbox("Track", reenable.TRACKS, key="reenable_track",
+                             format_func=lambda t: f"{t} ({track_label(t)})")
+        try:
+            off = reenable.switched_off_today(ctx.repos, track, ctx.now())
+            why_not = reenable.refusal(ctx.repos, ctx.settings, track, ctx.now())
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"State unreadable: {short_error(exc)}")
+            return
+        st.markdown(f"Now: **{safe('switched OFF — ' + str(off.get('reason', 'error'))) if off else 'not switched off'}**")
+        if why_not:
+            st.caption(f"Re-enable not possible: {safe(why_not)}")
+        ok = confirmed(f"Yes, re-enable {track} for today", "confirm_reenable")
+        if st.button("Re-enable track for today", disabled=not ok or why_not is not None, key="reenable"):
+            try:
+                message = reenable.reenable_track(ctx.repos, ctx.settings, track, actor="control_panel",
+                                                  now=ctx.now())
+            except Exception as exc:  # noqa: BLE001 - ReenableError or MongoDB
+                st.error(f"Not done: {safe(short_error(exc))}")
+                return
+            tell(ctx, f"{track} re-enabled for today (control panel). Restart the bot to start it.")
+            st.success(safe(message))
 
 
 # ---------------------------------------------------------------- Settings

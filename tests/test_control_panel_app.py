@@ -237,3 +237,32 @@ def test_execution_mode_is_shown_locked_and_never_a_widget(panel) -> None:
     keys = [w.key for w in (*at.number_input, *at.text_input, *at.selectbox, *at.checkbox)]
     assert "setting_execution_mode" not in keys
     assert not any(k and k.removeprefix("setting_") in autotrade.config.SECRET_SETTINGS for k in keys)
+
+
+def test_reenable_track_needs_confirmation_and_is_audited(panel) -> None:
+    from autotrade.timeutils import ist_today
+    from tests.panel_fakes import NOW
+    today = ist_today(NOW).isoformat()
+    panel.repos.system_state.set("options_c3_disabled", {"trade_date": today, "reason": "1 error in a row"})
+    at = run_app("Controls")
+    at.selectbox(key="reenable_track").set_value("options_c3").run()
+    assert "switched OFF" in all_text(at)
+    assert at.button(key="reenable").disabled  # not confirmed yet
+    at.checkbox(key="confirm_reenable").check().run()
+    at.button(key="reenable").click().run()
+    assert not at.exception, at.exception
+    assert panel.repos.system_state.get("options_c3_disabled").get("trade_date") is None
+    assert panel.repos.audit_log.recent(event="track_reenabled")[0].actor == "control_panel"
+    assert any("options_c3 re-enabled" in n for n in panel.notes)
+
+
+def test_reenable_track_refused_while_kill_switch_is_on(panel) -> None:
+    from autotrade.timeutils import ist_today
+    from tests.panel_fakes import NOW
+    panel.repos.system_state.set("options_c3_disabled", {"trade_date": ist_today(NOW).isoformat(), "reason": "x"})
+    panel.repos.system_state.set("kill_switch", {"active": True, "reason": "test"})
+    at = run_app("Controls")
+    at.selectbox(key="reenable_track").set_value("options_c3").run()
+    at.checkbox(key="confirm_reenable").check().run()
+    assert at.button(key="reenable").disabled
+    assert "kill switch is ON" in all_text(at)
