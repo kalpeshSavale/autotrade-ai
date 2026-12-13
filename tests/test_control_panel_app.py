@@ -25,7 +25,7 @@ from tests.conftest import FAKE_SECRETS
 from tests.panel_fakes import FakeBot, fill, make_context, write_logs
 
 APP = str(Path(__file__).resolve().parent.parent / "app" / "control_panel.py")
-PAGES = ["Home", "Controls", "Settings", "Reports", "Setup", "Logs"]
+PAGES = ["Home", "Charts", "Controls", "Settings", "Reports", "Setup", "Logs"]
 TELEGRAM_TOKEN = "123456789:AAHfakeTelegramTokenForTests_abcdefghij"
 PASSWORD = "correct horse battery"
 SECRETS = [

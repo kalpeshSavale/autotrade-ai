@@ -103,6 +103,7 @@ from autotrade.execution.factory import create_executor  # noqa: E402
 from autotrade.log_redaction import ConsoleFormatter, install_log_redaction, short_error  # noqa: E402
 from autotrade.journal.runs import RunRecorder  # noqa: E402
 from autotrade.journal.versions import build_version, git_commit  # noqa: E402
+from autotrade.options.option_candles import build_recorder as build_option_candles  # noqa: E402
 from autotrade.options.profiles import OPTIONS_C, OPTIONS_C2, OPTIONS_C3, OptionsProfile  # noqa: E402
 from autotrade.options.setup import build_options_track  # noqa: E402
 from autotrade.options.shared_feed import OptionsShared  # noqa: E402
@@ -355,6 +356,7 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
 
     client = mongo.create_client(settings)
     session = feed = live = retrier = executor = options = options_c2 = options_c3 = monitor = None
+    option_candles = None
     host_lock: HostLock | None = None
     recorder: RunRecorder | None = None
     watchdog: LoopWatchdog | None = None
@@ -486,11 +488,19 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
                 options_c2 = started
             else:
                 options = started
+        # Charts page: 1-min and 5-min candles of the subscribed option strikes, from the
+        # same live ticks (no extra Angel One requests), written in the background.
+        first_options = next((t for t in (options, options_c2, options_c3) if t is not None), None)
+        universe = getattr(getattr(first_options, "track", None), "universe", None)
+        if universe is not None:
+            option_candles = build_option_candles(universe, db, guard)
+            option_candles.start()
         live = LiveSession(engine, aggregator, feed, {i.token: i.symbol for i in instruments},
                            reporter, gap_filler=GapFiller(fetcher, by_symbol, reporter,
                                                           background=retrier, background_under=gentle),
                            warmup_retrier=retrier,
                            side_tracks=[t for t in (options, options_c2, options_c3) if t is not None],
+                           tick_listeners=[option_candles] if option_candles is not None else [],
                            exit_thread=True)  # prices + exits on their own thread
         if not wait_for_market_open(utc_now, time.sleep, reporter,
                                     heartbeat=lambda at: live.write_heartbeat(at, "waiting_for_open"),
@@ -541,6 +551,8 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
             retrier.stop()
         if feed is not None:
             feed.stop()
+        if option_candles is not None:
+            option_candles.stop()  # writes the last chart candles (dropped if MongoDB is down)
         if live is not None:
             live.write_heartbeat(utc_now(), "stopped")
         if recorder is not None:  # how this run ended (saved before the final report)

@@ -76,6 +76,7 @@ class LiveSession:
         warmup_retrier: WarmupRetrier | None = None,
         side_tracks: list[Any] | None = None,
         watchers: list[Callable[[datetime], Any]] | None = None,
+        tick_listeners: list[Any] | None = None,
         exit_thread: bool = False,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
@@ -92,6 +93,9 @@ class LiveSession:
         # Called at the end of every step (e.g. the Telegram alert monitor).
         # They must be quick; their errors are logged and ignored.
         self.watchers = list(watchers or [])
+        # Chart-data recorders (options/option_candles.py): on_messages() + step(), both
+        # quick and never raising. They never write to MongoDB on this thread.
+        self.tick_listeners = list(tick_listeners or [])
         self.db_guard = getattr(engine.repos, "guard", None)
         self.heartbeat_every = timedelta(seconds=heartbeat_seconds)
         self.stale_after = timedelta(seconds=stale_feed_seconds)
@@ -177,6 +181,9 @@ class LiveSession:
             self._wait = self.wait_min
         for track in self.side_tracks:
             track.on_messages(messages, now)
+        if messages:
+            for listener in self.tick_listeners:
+                listener.on_messages(messages, now)
 
     def step(self, now: datetime) -> None:
         """Main-loop work. The lock is held for everything EXCEPT history downloads
@@ -200,6 +207,8 @@ class LiveSession:
             self.engine.on_clock(now)
             for track in self.side_tracks:
                 track.step(now)
+            for listener in self.tick_listeners:
+                listener.step(now)
             self._watch_feed(now)
             if self._next_heartbeat is None or now >= self._next_heartbeat:
                 self.engine.check_kill_switch(now)

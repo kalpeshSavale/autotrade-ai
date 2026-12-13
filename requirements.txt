@@ -8,6 +8,7 @@ pyotp
 websocket-client
 logzero
 streamlit
+plotly
 pytest
 mongomock
 python-dotenv

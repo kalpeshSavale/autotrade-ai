@@ -74,10 +74,12 @@ class SignalRepository(Repository[Signal]):
         cursor = self.collection.find({"symbol": symbol}).sort("timestamp", DESCENDING).limit(limit)
         return self._load_many(cursor)
 
-    def find_between(self, start: datetime, end: datetime, track: str | None = None) -> list[Signal]:
-        """Signals whose candle started between start and end (track=None: all tracks)."""
+    def find_between(self, start: datetime, end: datetime, track: str | None = None,
+                     limit: int = 0) -> list[Signal]:
+        """Signals whose candle started between start and end (track=None: all tracks).
+        limit=0: no limit."""
         query = {"timestamp": {"$gte": ensure_utc(start), "$lte": ensure_utc(end)}, **track_query(track)}
-        return self._load_many(self.collection.find(query).sort("timestamp", ASCENDING))
+        return self._load_many(self.collection.find(query).sort("timestamp", ASCENDING).limit(limit))
 
     def recent(self, limit: int = 20, track: str | None = None) -> list[Signal]:
         """The newest signals (all tracks by default), newest first."""

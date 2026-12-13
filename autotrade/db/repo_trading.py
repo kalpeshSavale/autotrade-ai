@@ -68,10 +68,10 @@ class PaperTradeRepository(Repository[PaperTrade]):
     model = PaperTrade
 
     def find_between(self, start: datetime, end: datetime,
-                     track: str | None = EQUITY_TRACK) -> list[PaperTrade]:
-        """Completed trades whose EXIT happened between start and end."""
+                     track: str | None = EQUITY_TRACK, limit: int = 0) -> list[PaperTrade]:
+        """Completed trades whose EXIT happened between start and end (limit=0: no limit)."""
         query = {"exit_time": {"$gte": ensure_utc(start), "$lte": ensure_utc(end)}, **track_query(track)}
-        return self._load_many(self.collection.find(query).sort("exit_time", ASCENDING))
+        return self._load_many(self.collection.find(query).sort("exit_time", ASCENDING).limit(limit))
 
     def find_for_order(self, paper_order_id: str) -> list[PaperTrade]:
         """Trades that used this order as their entry or exit."""

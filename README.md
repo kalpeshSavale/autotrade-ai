@@ -139,6 +139,17 @@ Then open http://127.0.0.1:8501 in a browser on the same PC. Its pages are:
 
 * **Home** — bot status, heartbeat, main-loop status, MongoDB, Angel One rate-limit
   pause, today's P&L and kill switch per track, and the last 20 signals.
+* **Charts** (read only) — candlesticks with EMA 9, EMA 21 and VWAP (the strategy's own
+  5-minute values, no look-ahead), volume with the 1.5× average line, and RSI with the
+  allowed band. Markers show signals (skipped ones in grey, with the reason), entries and
+  exits (with exit reason and net P&L). Stop-loss and target lines run from entry to exit;
+  for options_c2 the stop is drawn as a stepped line through every recorded move.
+  Options tracks show the NIFTY futures (signal source) above the option premium, and
+  the two panels zoom together. Tap a row of "Trades today" to open its chart. In market
+  hours the page refreshes every 15 s, and open positions show their current stop-loss,
+  target and unrealised P&L. Option premium candles (1-min and 5-min) are stored from
+  the live ticks of the subscribed strikes from 15 Dec 2026 onwards, with no extra
+  Angel One requests. Earlier days show only the entry and exit points.
 * **Controls** — Start, Stop, Restart and the kill switch. On Windows, Start runs
   `scripts\start_trading_day.ps1` in a new window. Stop is graceful.
 * **Settings** — forms per track. Every change is written to the audit log and sent

@@ -3,7 +3,8 @@
 Start it with scripts/run_control_panel.py (it reads the address and port from
 the settings: default http://127.0.0.1:8501; on the server the Tailscale address).
 
-Pages: Home (live status, refreshes every 15 s), Controls (start / stop / restart /
+Pages: Home (live status, refreshes every 15 s), Charts (read-only candles, signals and
+trades; live every 15 s in market hours), Controls (start / stop / restart /
 kill switch), Settings (config/settings.json), Reports (incl. excluded days), Setup, Logs.
 
 Safety:
@@ -30,6 +31,7 @@ from autotrade.config import SECRET_SETTINGS, Settings  # noqa: E402
 from autotrade.log_redaction import redact_text, short_error  # noqa: E402
 from autotrade.ops.bot_control import BotControlError  # noqa: E402
 from autotrade.options import reenable  # noqa: E402
+from autotrade.panel import charts_page  # noqa: E402
 from autotrade.panel import context as panel_context  # noqa: E402
 from autotrade.panel import auth as panel_auth  # noqa: E402
 from autotrade.panel.auth import password_required, verify_password  # noqa: E402
@@ -47,7 +49,7 @@ from autotrade.settings_store import (SOURCE_FILE, SettingsChangeError, field_so
                                       ignored_file_keys, should_move)
 from autotrade.timeutils import ist_today  # noqa: E402
 
-PAGES = ["Home", "Controls", "Settings", "Reports", "Setup", "Logs"]
+PAGES = ["Home", "Charts", "Controls", "Settings", "Reports", "Setup", "Logs"]
 STATE_ICONS = {"running": "🟢", "starting": "🟡", "stopping": "🟠", "stopped": "⚪", "failed": "🔴",
                "unknown": "⚫"}
 REFRESH_SECONDS = 15
@@ -605,8 +607,12 @@ def page_logs(ctx: Any) -> None:
     st.code(tail(ctx.log_dir / chosen_dump, 400, ctx.settings), language=None)
 
 
-RENDER = {"Home": page_home, "Controls": page_controls, "Settings": page_settings, "Reports": page_reports,
-          "Setup": page_setup, "Logs": page_logs}
+def page_charts(ctx: Any) -> None:
+    charts_page.render(ctx, safe=safe)
+
+
+RENDER = {"Home": page_home, "Charts": page_charts, "Controls": page_controls, "Settings": page_settings,
+          "Reports": page_reports, "Setup": page_setup, "Logs": page_logs}
 
 
 def main() -> None:
