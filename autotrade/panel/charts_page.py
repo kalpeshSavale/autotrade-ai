@@ -15,8 +15,10 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from autotrade.panel.chart_data import (TIMEFRAMES, TRACKS, TradeRow, build_chart, day_activity, equity_symbols,
-                                        futures_symbol, has_interval, is_options, option_symbols, trade_rows)
+from autotrade.panel.chart_data import (FUTURES_PLACEHOLDER, NO_DATA, TIMEFRAMES, TRACKS, TradeRow, build_chart,
+                                        day_activity, equity_symbols, futures_symbol, has_interval, is_options,
+                                        option_symbols, trade_rows)
+from autotrade.panel.code_freshness import restart_hint, stale_modules
 from autotrade.panel.chart_figure import CONFIG, build_figure
 from autotrade.panel.status import in_market_hours
 from autotrade.timeutils import ist_today
@@ -73,7 +75,11 @@ def render(ctx: Any, safe: Any = str) -> None:
         try:
             _chart_body(ctx, track, day, today, safe)
         except Exception as exc:  # noqa: BLE001 - a chart problem must never break the panel
-            st.error(f"Chart could not be built: {safe(exc)}")
+            stale = stale_modules()
+            if stale:  # old code still in memory (see panel/code_freshness.py)
+                st.warning(restart_hint(stale))
+            else:
+                st.error(f"Chart could not be built: {safe(exc)}")
 
     chart()
 
@@ -98,7 +104,7 @@ def _chart_body(ctx: Any, track: str, day: date, today: date, safe: Any) -> None
         if symbol is None:
             st.caption("The NIFTY futures contract of this day is not known (no options signal and no "
                        "trader heartbeat): the futures panel stays empty.")
-            symbol = "NIFTY futures"
+            symbol = FUTURES_PLACEHOLDER
         contracts = option_symbols(activity) or [NO_CONTRACT]
         chosen = _choose("Option contract", contracts, "chart_symbol")
         option_symbol = None if chosen in (None, NO_CONTRACT) else chosen
@@ -119,6 +125,9 @@ def _chart_body(ctx: Any, track: str, day: date, today: date, safe: Any) -> None
         text = "unknown (no price yet)" if pnl is None else f"Rs {pnl:,.2f}"
         st.info(f"OPEN {safe(name)}: unrealised P&L {text} (before exit charges). Current stop / target "
                 "are drawn on the chart.")
+    if data.no_data:
+        st.info(NO_DATA + " Candles, signals and trades appear here once the trader has recorded them.")
+        return
     for note in data.notes:
         st.caption(safe(note))
     st.plotly_chart(build_figure(data), config=CONFIG, key=f"chart|{table_key}|{symbol}|{option_symbol}")

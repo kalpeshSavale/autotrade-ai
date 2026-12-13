@@ -347,9 +347,25 @@ class ChartData:
     rsi_band_short: tuple[float, float] | None = None
     volume_multiplier: float = 1.5
 
+    no_data: bool = False  # nothing at all for this day (yet): show NO_DATA, not an empty chart
+
     @property
     def is_options(self) -> bool:
         return is_options(self.track)
+
+    def counts(self) -> dict[str, int]:
+        """For scripts/check_charts.py and the tests."""
+        kinds = [m.kind for m in self.markers]
+        return {"candles": len(self.candles),
+                "premium_candles": 0 if self.premium is None else len(self.premium),
+                "signals": kinds.count("SIGNAL"), "skipped": kinds.count("SKIPPED"),
+                "entries": kinds.count("ENTRY"), "exits": kinds.count("EXIT"),
+                "sl_lines": sum(line.kind in STOP_KINDS for line in self.lines),
+                "target_lines": sum(line.kind == "TARGET" for line in self.lines)}
+
+
+NO_DATA = "No data for this date yet."
+STOP_KINDS = ("STOP", "STOP_STEPS", "FUTURES_STOP", "CANDLE_STOP")
 
 
 def build_chart(repos: Any, settings: Settings, track: str, symbol: str, day: date,
@@ -392,6 +408,8 @@ def build_chart(repos: Any, settings: Settings, track: str, symbol: str, day: da
         data.markers += position_markers(p, options)
         data.lines += position_lines(p, now or ensure_utc(datetime.now(UTC)), options)
         data.open_pnl[p.symbol] = unrealised_pnl(p)
+    if candles.empty and not data.markers and (data.premium is None or data.premium.empty):
+        data.no_data, data.notes = True, [NO_DATA]  # e.g. today before the market opens
     return data
 
 
@@ -442,3 +460,28 @@ def has_interval(repos: Any, symbol: str, day: date, interval: str) -> bool:
     return repos.candles.collection.find_one({"symbol": symbol, "interval": interval,
                                    "timestamp": {"$gte": start, "$lt": end}}, {"_id": 1}) is not None
 
+
+
+FUTURES_PLACEHOLDER = "NIFTY futures"
+
+
+def charts_for_day(repos: Any, settings: Settings, track: str, day: date, universe: list[str] | None = None,
+                   now: datetime | None = None) -> list[ChartData]:
+    """Every chart the page would draw for this track and day (same code path as the page):
+    equity: each stock with a signal or trade (else the first stock of `universe`);
+    options: the futures + each option contract traded or held (else the futures alone)."""
+    activity = day_activity(repos, track, day)
+    if is_options(track):
+        symbol = futures_symbol(repos, activity) or FUTURES_PLACEHOLDER
+        contracts: list[str | None] = list(option_symbols(activity)) or [None]
+        return [build_chart(repos, settings, track, symbol, day, option_symbol=c, activity=activity, now=now)
+                for c in contracts]
+    symbols = equity_symbols(activity, [])
+    if not symbols and universe:
+        symbols = [sorted(universe)[0]]
+    if not symbols:
+        empty = with_indicators(pd.DataFrame(columns=["timestamp", "open", "high", "low", "close", "volume"]),
+                                strategy_config(settings))
+        return [ChartData(track=track, day=day, symbol="", interval=SIGNAL_INTERVAL, candles=empty,
+                          notes=[NO_DATA], no_data=True)]
+    return [build_chart(repos, settings, track, s, day, activity=activity, now=now) for s in symbols]

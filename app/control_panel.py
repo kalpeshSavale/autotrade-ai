@@ -32,6 +32,7 @@ from autotrade.log_redaction import redact_text, short_error  # noqa: E402
 from autotrade.ops.bot_control import BotControlError  # noqa: E402
 from autotrade.options import reenable  # noqa: E402
 from autotrade.panel import charts_page  # noqa: E402
+from autotrade.panel import code_freshness  # noqa: E402
 from autotrade.panel import context as panel_context  # noqa: E402
 from autotrade.panel import auth as panel_auth  # noqa: E402
 from autotrade.panel.auth import password_required, verify_password  # noqa: E402
@@ -629,6 +630,9 @@ def main() -> None:
     st.sidebar.title("AutoTrade AI")
     st.sidebar.caption("PAPER TRADING ONLY")
     page = st.sidebar.radio("Page", PAGES, key="page")
+    stale = code_freshness.stale_modules()
+    if stale:  # old code still in memory after an update: say so instead of failing oddly
+        st.warning(code_freshness.restart_hint(stale))
     RENDER[page](ctx)
     st.sidebar.caption(f"{ist_text(ctx.now(), '%d %b %H:%M')} IST")
 
