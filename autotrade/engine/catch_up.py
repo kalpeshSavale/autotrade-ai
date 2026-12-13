@@ -32,6 +32,7 @@ from typing import Any, Callable
 import pandas as pd
 from pydantic import BaseModel, Field
 
+from autotrade.broker.api_budget import calling_as
 from autotrade.broker.instruments import Instrument
 from autotrade.data.candle_aggregator import AggregatedCandle
 from autotrade.data.candles import CandleFetcher
@@ -262,8 +263,9 @@ def refresh_open_prices(engine: TradingEngine, gateway: object, instruments: dic
         if instrument is None:
             continue
         try:
-            response = gateway.ltp_data(instrument.exchange, instrument.trading_symbol,  # type: ignore[attr-defined]
-                                        instrument.token)
+            with calling_as("restart_open_prices"):
+                response = gateway.ltp_data(instrument.exchange, instrument.trading_symbol,  # type: ignore[attr-defined]
+                                            instrument.token)
             ltp = float(response["data"]["ltp"])
         except LiveTradingDisabledError:
             raise

@@ -23,6 +23,7 @@ from typing import Any
 
 import pandas as pd
 
+from autotrade.broker.api_budget import calling_as
 from autotrade.config import Settings
 from autotrade.data.candles import CandleFetcher
 from autotrade.data.warmup import (LOOKBACK_CALENDAR_DAYS, MIN_CANDLES_FULL_DAY, load_warmup, missing_from,
@@ -35,6 +36,7 @@ from autotrade.engine.reporter import EventReporter
 from autotrade.options.contracts import Contract, build_universe
 from autotrade.options.isolation import IsolatedTrack
 from autotrade.options.profiles import OPTIONS_C, OPTIONS_C2, OptionsProfile
+from autotrade.options.shared_feed import OptionsShared, SharedLtpPoller, SharedStrikes
 from autotrade.options.track import OptionsTrack
 from autotrade.options.startup_wait import BackgroundGapFill, RateLimitTimeout, RateLimitWait, gap_load
 from autotrade.options.track_c2 import OptionsC2Track
@@ -53,7 +55,8 @@ def _holidays(repos: Repositories) -> set[date]:
 def index_ltp_fallback(gateway: Any, index: Contract):
     """Read-only LTP of the NIFTY index (used only if the spot feed is silent)."""
     def fetch() -> float | None:
-        response = gateway.ltp_data(index.exchange, index.trading_symbol, index.token)
+        with calling_as("options_ltp_fallback"):
+            response = gateway.ltp_data(index.exchange, index.trading_symbol, index.token)
         ltp = float(response["data"]["ltp"])
         return ltp if ltp > 0 else None
 
@@ -72,9 +75,11 @@ def build_options_track(
     history: pd.DataFrame | None = None,
     waiter: RateLimitWait | None = None,
     clock: Any = None,
+    shared: OptionsShared | None = None,
 ) -> IsolatedTrack:
     """`history`: futures candles already loaded by the other options track (saves a download).
-    `waiter`: shared by all options tracks of one start (one Telegram message)."""
+    `waiter`: shared by all options tracks of one start (one Telegram message).
+    `shared`: ONE strike subscription and ONE index-LTP poller for all options tracks."""
     now = ensure_utc(now)
     clock = clock or utc_now
     waiter = waiter or RateLimitWait()
@@ -84,10 +89,10 @@ def build_options_track(
     holidays = _holidays(repos)
     universe = build_universe(scrip_rows, ist_today(now), settings.options_underlying,
                               settings.options_futures_roll_days, holidays)
+    strikes, ltp = shared_parts(shared, settings, universe, gateway, feed)
     track_class = OptionsC2Track if profile is OPTIONS_C2 else OptionsTrack
-    track = track_class(settings, repos, universe, reporter, feed=feed,
-                        spot_fallback=index_ltp_fallback(gateway, universe.index), started_at=now,
-                        profile=profile)
+    track = track_class(settings, repos, universe, reporter, feed=feed, spot_fallback=ltp,
+                        started_at=now, profile=profile, strikes=strikes)
     if history is not None and not history.empty:
         track.load_history(history)
         reporter.info(f"{profile.tag} warm-up: {len(track.history)} candles of {universe.future.trading_symbol} "
@@ -100,6 +105,21 @@ def build_options_track(
         start_gap_fill(track, fetcher, gap_from, now, clock)
     track.subscribe()
     return isolate(track, reporter, repos, profile)
+
+
+def shared_parts(shared: OptionsShared | None, settings: Settings, universe: Any, gateway: Any,
+                 feed: Any) -> tuple[SharedStrikes, SharedLtpPoller]:
+    """The shared strike set and LTP poller (made by the first options track)."""
+    shared = shared or OptionsShared()
+    if shared.strikes is None or not shared.strikes.same_universe(universe):
+        if shared.strikes is not None:  # should not happen: all tracks use the same settings
+            logger.warning("Options tracks use different contracts; strikes are NOT shared")
+            return (SharedStrikes(universe, feed, settings.options_strikes_each_side),
+                    SharedLtpPoller(index_ltp_fallback(gateway, universe.index)))
+        shared.strikes = SharedStrikes(universe, feed, settings.options_strikes_each_side)
+        shared.ltp = SharedLtpPoller(index_ltp_fallback(gateway, universe.index))
+    assert shared.ltp is not None
+    return shared.strikes, shared.ltp
 
 
 def _seconds_left(fetcher: CandleFetcher):

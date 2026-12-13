@@ -181,6 +181,10 @@ class TelegramNotifier:
                 self.api.call("sendMessage", chat_id=self.chat_id, text=text,
                               disable_web_page_preview=True)
                 self.sent += 1
+                # Logged so the log shows WHICH alerts really went out (11 Dec 2026: it
+                # could not be proven afterwards that "MongoDB unavailable" was delivered).
+                lines = text.splitlines()
+                logger.info("Telegram alert delivered: %s", " | ".join(lines[:2])[:160])
                 return True
             except TelegramError as exc:
                 if exc.permanent or attempt == attempts - 1 or self._stop.is_set():

@@ -275,11 +275,12 @@ def test_options_daily_stop_and_auto_disable_alerts(repos) -> None:
     assert "20 errors in a row" in sink.messages[1] and "equity track continues" in sink.messages[1]
 
 
-def test_warmup_still_failing_after_retries(repos) -> None:
+def test_warmup_alert_only_when_one_symbol_fails_over_15_minutes(repos) -> None:
+    """11 Dec 2026: no alert for a few short failures; one symbol failing > 15 min alerts."""
     clock = Clock(ist(9, 0))
 
     def load(inst, at):
-        if inst.symbol == "TCS" and clock.now >= ist(9, 30):
+        if inst.symbol == "TCS" and clock.now >= ist(9, 5):
             import pandas as pd
             return pd.DataFrame()
         raise RuntimeError("history API error")
@@ -290,25 +291,48 @@ def test_warmup_still_failing_after_retries(repos) -> None:
     alerts.clock = clock
     monitor = AlertMonitor(alerts, session)
     monitor._check_feed = lambda now: None
-    for minute in range(1, 4):
+    for minute in range(1, 16):  # 2 symbols failing, then only INFY, for 15 minutes: quiet
         clock.now = ist(9, minute)
         retrier.run_once()
         monitor.check(clock.now)
-    assert len(sink.messages) == 1
-    assert "Warm-up still failing" in sink.messages[0] and "INFY, TCS" in sink.messages[0]
-    clock.now = ist(9, 30)
-    retrier.run_once()  # TCS loads now; INFY still failing: a reminder (10+ minutes later)
-    monitor.check(clock.now)
-    clock.now = ist(9, 31)
+    assert sink.messages == []
+    clock.now = ist(9, 16, 30)  # INFY has now been failing for more than 15 minutes
     retrier.run_once()
     monitor.check(clock.now)
-    assert len(sink.messages) == 2
-    assert "still going on" in sink.messages[1] and "1 symbol(s) after 3+ retries: INFY" in sink.messages[1]
+    assert len(sink.messages) == 1
+    assert "Warm-up still failing" in sink.messages[0] and "more than 15 minutes: INFY" in sink.messages[0]
     retrier.stop_at = ist(9, 40)  # retries end (as at 15:30): the problem is closed
     clock.now = ist(9, 40)
     retrier.run_once()
     monitor.check(clock.now)
-    assert "RESOLVED: Warm-up still failing" in sink.messages[2]
+    assert "RESOLVED: Warm-up still failing" in sink.messages[1]
+
+
+def test_warmup_alert_at_once_when_five_symbols_fail(repos) -> None:
+    clock = Clock(ist(9, 0))
+    from autotrade.broker.instruments import Instrument
+    five_instruments = [Instrument(symbol=f"SYM{n}", trading_symbol=f"SYM{n}-EQ", token=str(900 + n))
+                        for n in range(5)]
+
+    def load(inst, at):
+        raise RuntimeError("history API error")
+
+    four = WarmupRetrier(five_instruments[:4], load, clock=clock, waits=(1, 1))
+    session, _, _ = make_session(repos, ist(9, 0), warmup_retrier=four)
+    alerts, sink, _ = manager()
+    alerts.clock = clock
+    monitor = AlertMonitor(alerts, session)
+    monitor._check_feed = lambda now: None
+    clock.now = ist(9, 1)
+    four.run_once()
+    monitor.check(clock.now)
+    assert sink.messages == []  # 4 symbols: not yet
+    five = WarmupRetrier(five_instruments, load, clock=clock, waits=(1, 1))
+    session.warmup_retrier = five
+    clock.now = ist(9, 2)
+    five.run_once()
+    monitor.check(clock.now)
+    assert len(sink.messages) == 1 and "5 symbol(s) failing" in sink.messages[0]
 
 
 def test_main_loop_stuck_watchdog() -> None:

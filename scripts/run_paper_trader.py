@@ -71,17 +71,19 @@ import logzero  # noqa: E402
 from autotrade.alerts.manager import ATLAS_HINT, AlertManager  # noqa: E402
 from autotrade.alerts.monitor import AlertMonitor, LoopWatchdog  # noqa: E402
 from autotrade.alerts.startup_state import collect_startup_state  # noqa: E402
+from autotrade.broker.api_budget import ApiBudget, install_budget  # noqa: E402
 from autotrade.broker.rate_limit_breaker import RateLimitBreaker  # noqa: E402
 from autotrade.console import install_nonblocking_console, restore_console  # noqa: E402
 from autotrade.ops.host_lock import ActiveHostError, HostLock  # noqa: E402
+from autotrade.ops.atlas_recovery import AtlasIpRecovery  # noqa: E402
 from autotrade.ops.stop_flag import (STOP_FLAG_NAME, StopFlag, StopRequested, StopWatcher,  # noqa: E402
                                      install_stop_signals)
 from autotrade.single_instance import (ALREADY_RUNNING_EXIT_CODE, AlreadyRunningError,  # noqa: E402
                                        SingleInstanceLock, is_running)
 from autotrade.alerts.telegram import create_notifier  # noqa: E402
 from autotrade.broker.instruments import build_nse_equity_map, load_scrip_master  # noqa: E402
-from autotrade.broker.market_feed import MarketFeed  # noqa: E402
-from autotrade.broker.session import LoginError, login  # noqa: E402
+from autotrade.broker.market_feed import FeedSessionRefresher, MarketFeed  # noqa: E402
+from autotrade.broker.session import LoginError, login, relogin  # noqa: E402
 from autotrade.config import get_settings  # noqa: E402
 from autotrade.data.candle_aggregator import CandleAggregator  # noqa: E402
 from autotrade.data.candles import CandleFetcher, history_rate_limiter  # noqa: E402
@@ -89,6 +91,7 @@ from autotrade.data.nifty50 import load_nifty50_symbols  # noqa: E402
 from autotrade.data.warmup import warmup_frame  # noqa: E402
 from autotrade.db import mongo  # noqa: E402
 from autotrade.db.guard import DbGuard, wait_for_database  # noqa: E402
+from autotrade.db.replay import replay_pending  # noqa: E402
 from autotrade.db.repositories import Repositories  # noqa: E402
 from autotrade.engine.catch_up import GapFiller, gap_load, refresh_open_prices, warm_up  # noqa: E402
 from autotrade.engine.live_session import LiveSession, wait_for_market_open  # noqa: E402
@@ -102,6 +105,7 @@ from autotrade.journal.runs import RunRecorder  # noqa: E402
 from autotrade.journal.versions import build_version, git_commit  # noqa: E402
 from autotrade.options.profiles import OPTIONS_C, OPTIONS_C2, OPTIONS_C3, OptionsProfile  # noqa: E402
 from autotrade.options.setup import build_options_track  # noqa: E402
+from autotrade.options.shared_feed import OptionsShared  # noqa: E402
 from autotrade.options.startup_wait import RateLimitWait  # noqa: E402
 from autotrade.reports.daily_report import (build_daily_report, format_daily_report,  # noqa: E402
                                             format_memory_summary)
@@ -181,21 +185,44 @@ def final_report(repos: Repositories | None, guard: DbGuard | None, executor: ob
 DAILY_SUMMARY_AT = clock_time(15, 31)
 
 
+MEMORY_NOTE = ("Built from the trader's memory: MongoDB could not be read. "
+               "Run scripts\\daily_report.py later for the full report.")
+
+
 def send_daily_summaries(alerts: AlertManager, repos: Repositories | None, pnl: dict[str, float],
-                         tracks: list[str]) -> None:
-    """One Telegram end-of-day summary per track (from MongoDB; from memory if it can't be read)."""
+                         tracks: list[str], executors: dict[str, object] | None = None) -> None:
+    """One Telegram end-of-day summary per track: from MongoDB, or (11 Dec 2026 fix) built
+    from the executors' in-memory trades when MongoDB is down. Never raises."""
     today = ist_today()
+    guard = getattr(repos, "guard", None)
     for track in tracks:
         try:
             if repos is None:
                 raise RuntimeError("MongoDB was never connected")
+            if guard is not None and not guard.available:
+                raise RuntimeError("MongoDB unavailable")
             r = build_daily_report(repos, today, track)
             alerts.daily_summary(track, len(r.trades), r.wins, r.gross_pnl, r.charges, r.net_pnl)
+            continue
         except Exception as exc:
-            logging.getLogger(__name__).warning("Daily summary alert from MongoDB failed: %s",
-                                                short_error(exc))
-            alerts.send("End-of-day summary (from memory; MongoDB could not be read)",
-                        [f"NET P&L today: Rs {pnl.get(track, 0.0):+,.2f}"], track)
+            logging.getLogger(__name__).warning("Daily summary for %s from MongoDB failed (%s); "
+                                                "using the trader's memory", track, short_error(exc))
+        memory_summary(alerts, track, (executors or {}).get(track), pnl.get(track, 0.0))
+
+
+def memory_summary(alerts: AlertManager, track: str, executor: object, pnl: float) -> None:
+    """End-of-day summary from the executor's in-memory list of today's closed trades."""
+    closed = getattr(executor, "closed_today", None)
+    if executor is None or closed is None:
+        alerts.send("End-of-day summary (from memory; MongoDB could not be read)",
+                    [f"NET P&L today: Rs {pnl:+,.2f}"], track)
+        return
+    trades = list(closed)
+    wins = sum(1 for t in trades if t.net_pnl > 0)
+    gross = round(sum(t.gross_pnl for t in trades), 2)
+    charges = round(sum(t.charges for t in trades), 2)
+    net = round(sum(t.net_pnl for t in trades), 2)
+    alerts.daily_summary(track, len(trades), wins, gross, charges, net, note=MEMORY_NOTE)
 
 
 def wait_until(target_utc: object, max_seconds: float = 120) -> None:
@@ -259,6 +286,9 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
 
     settings = get_settings()  # stops here if EXECUTION_MODE is not "paper"
     install_log_redaction(settings)
+    # ONE request budget for every Angel One call (all tracks, threads and retries).
+    budget = ApiBudget.from_settings(settings)
+    install_budget(budget)
     print(format_settings_summary(settings, unknown_env_keys(), env_settings_to_move()))
     print("=" * 72)
     now = utc_now()
@@ -278,9 +308,14 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
     tracks = [EQUITY_TRACK] + [p.track for p in options_profiles]
     # "Bot STARTED" is sent once today's state has been read from MongoDB (below).
 
+    # 11 Dec 2026: MongoDB SSL handshake errors (Atlas refusing our IP) during the day.
+    # Adds this computer's IP to Atlas at once, then at most every 10 minutes (background).
+    atlas_recovery = AtlasIpRecovery(settings, send=lambda title, lines: alerts.send(title, lines))
+
     def database_event(event: str, info: dict) -> None:
         reporter.database_event(event, info)
         alerts.database_event(event, info)
+        atlas_recovery.on_db_event(event, info)
 
     def say_db(line: str) -> None:  # start-up MongoDB wait: console + alert
         print(line)
@@ -318,6 +353,9 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
             return ALREADY_RUNNING_EXIT_CODE
         host_lock.start_heartbeat(on_lost=watcher.request)
         mongo.ensure_indexes(db)
+        # Records saved to logs\\unsaved_db_writes_*.jsonl during an earlier MongoDB outage go
+        # into MongoDB FIRST, so restart recovery sees the real exits (not "STALE" positions).
+        replay_pending(db, LOG_DIR, say=print)
         repos = guard.wrap(Repositories.from_db(db))
         reporter.audit_log = repos.audit_log
         reporter.info(f"Paper trader starting (MongoDB '{settings.mongodb_db}' connected)")
@@ -393,8 +431,11 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
         retrier.start()
 
         aggregator = CandleAggregator(started_at=utc_now(), close_grace_seconds=3)
+        # Every reconnect opens a NEW websocket with a fresh feed token (re-login at most once a
+        # minute; if that fails, the old token is used and the next reconnect tries again).
         feed = MarketFeed(session, settings.angel_api_key.get_secret_value(),  # type: ignore[union-attr]
-                          [i.token for i in instruments])
+                          [i.token for i in instruments],
+                          refresh_session=FeedSessionRefresher(lambda s: relogin(settings, s), session))
         # OPTIONS PAPER TRACKS: same login and websocket. Each one is started in its own
         # try/except: if one fails, only a warning is printed and everything else runs.
         history = None
@@ -402,10 +443,11 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
         # Telegram message for all tracks); it never switches a track off.
         options_wait = RateLimitWait(say=reporter.warning, alert=alerts.send,
                                      check=watcher.raise_if_stopped)
+        options_shared = OptionsShared()  # ONE strike set + ONE index-LTP poller for all tracks
         for profile in options_profiles:
             started = start_options_track(profile, settings, repos, scrip_rows, fetcher, session,
                                           feed, alerts, reporter, recorder, journal, history,
-                                          waiter=options_wait)
+                                          waiter=options_wait, shared=options_shared)
             if started is None:
                 continue
             history = started.track.history  # the next options track reuses these futures candles
@@ -476,6 +518,7 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
             recorder.end(utc_now(), stop_reason, failed, retrier.pending if retrier is not None else [])
         if session is not None:
             session.logout()
+        budget.log_summary()  # who used the Angel One request budget today
         if host_lock is not None:
             host_lock.release()
         if repos is not None:
@@ -513,14 +556,15 @@ def exit_after_stall(reason: str, alerts: AlertManager, notifier: object, guard:
 def start_options_track(profile: OptionsProfile, settings: object, repos: Repositories,
                         scrip_rows: list, fetcher: CandleFetcher, session: object, feed: object,
                         alerts: AlertManager, reporter: EventReporter, recorder: RunRecorder,
-                        journal: object, history: object = None, waiter: object = None) -> object:
+                        journal: object, history: object = None, waiter: object = None,
+                        shared: object = None) -> object:
     """Build one options paper track (options_c, options_c2 or the options_c3 experiment).
     Returns its IsolatedTrack, or None if it could not start (a warning is shown)."""
     try:
         isolated = build_options_track(settings, repos, scrip_rows, fetcher,  # type: ignore[arg-type]
                                        session.gateway, feed, utc_now(),  # type: ignore[attr-defined]
                                        profile=profile, history=history,  # type: ignore[arg-type]
-                                       waiter=waiter)  # type: ignore[arg-type]
+                                       waiter=waiter, shared=shared)  # type: ignore[arg-type]
         isolated.reporter.listeners.append(alerts.on_report)
         track = isolated.track
         track.journal, track.executor.run_id = journal, journal.run_id  # type: ignore[attr-defined]
@@ -565,7 +609,9 @@ def finish_alerts(alerts: AlertManager, notifier: object, repos: Repositories | 
                                                                           get_settings().square_off_time)):
             if market_closed:
                 wait_until(ist_datetime(ist_today(now), DAILY_SUMMARY_AT))
-            send_daily_summaries(alerts, repos, pnl, tracks)
+            send_daily_summaries(alerts, repos, pnl, tracks,
+                                 executors=monitor.executors() if monitor is not None
+                                 else {EQUITY_TRACK: executor})
         alerts.stopped(stop_reason, failed, pnl if executor is not None else None)
     except Exception as exc:
         logging.getLogger(__name__).warning("Final alerts failed: %s", short_error(exc))

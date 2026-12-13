@@ -12,8 +12,16 @@ How it works:
   re-subscribed after every reconnect and can be changed while running
   (only the difference is subscribed/unsubscribed).
 * The SDK's own reconnect logic is switched off (max_retry_attempt=0) because
-  it sleeps inside the network thread. Instead the main loop sees
-  `alive == False` and calls reconnect(), with growing waits between tries.
+  it sleeps inside the network thread. (That is why the SDK logs "Connection
+  closed due to max retry attempts reached" on every drop, e.g. 11 Dec 11:05.)
+  Instead the main loop sees `alive == False` and calls reconnect(), with
+  growing waits between tries, for as long as the market is open.
+* reconnect() always builds a NEW websocket. With `refresh_session` (set by the
+  trader) it first logs in again for a FRESH feed token (at most once a minute,
+  see FeedSessionRefresher); if that login fails, the old tokens are used.
+* 11 Dec 2026 fix: the SDK keeps (and later appends to) the token lists we pass
+  to subscribe(), so every reconnect made our groups bigger (options_futures:
+  1 -> 3 -> 5 -> 7 tokens). We now always pass the SDK a COPY.
 """
 
 from __future__ import annotations
@@ -21,6 +29,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 from functools import partial
 from typing import Any, Callable
 
@@ -36,6 +45,30 @@ CORRELATION_ID = "autotrade1"  # max 10 characters, echoed back in error replies
 MAX_QUEUE = 200_000
 
 
+class FeedSessionRefresher:
+    """Fresh feed token for each reconnect: a new login at most every `min_interval`
+    seconds; in between, the newest session is reused."""
+
+    def __init__(self, login_again: Callable[[BrokerSession], BrokerSession], session: BrokerSession,
+                 min_interval: float = 60.0, clock: Callable[[], float] = time.monotonic) -> None:
+        self.login_again = login_again
+        self.session = session
+        self.min_interval = min_interval
+        self.clock = clock
+        self.logins = 0
+        self._last: float | None = None
+
+    def __call__(self) -> BrokerSession:
+        now = self.clock()
+        if self._last is not None and now - self._last < self.min_interval:
+            return self.session
+        self._last = now
+        self.session = self.login_again(self.session)
+        self.logins += 1
+        logger.info("Price feed: logged in again for a fresh feed token")
+        return self.session
+
+
 class MarketFeed:
     def __init__(
         self,
@@ -43,6 +76,7 @@ class MarketFeed:
         api_key: str,
         tokens: list[str],
         ws_factory: Callable[..., Any] = SmartWebSocketV2,
+        refresh_session: Callable[[], BrokerSession] | None = None,
     ) -> None:
         if not tokens:
             raise ValueError("No tokens to subscribe to")
@@ -50,6 +84,8 @@ class MarketFeed:
         self._api_key = api_key
         self.tokens = list(tokens)
         self._ws_factory = ws_factory
+        self.refresh_session = refresh_session
+        self.session_refreshes = 0
         self._queue: queue.Queue[dict[str, Any]] = queue.Queue(maxsize=MAX_QUEUE)
         self._ws: Any = None
         self._thread: threading.Thread | None = None
@@ -93,7 +129,14 @@ class MarketFeed:
                 logger.debug("close_connection failed: %s", exc)
 
     def reconnect(self) -> None:
+        """Close the old websocket and open a NEW one (with fresh tokens when possible)."""
         self.stop()
+        if self.refresh_session is not None:
+            try:
+                self._session = self.refresh_session()
+                self.session_refreshes += 1
+            except Exception as exc:  # keep the old tokens; the next reconnect tries again
+                logger.warning("Fresh feed token not available (%s); reconnecting with the old one", exc)
         self.start()
 
     def set_group(self, name: str, mode: int, exchange_type: int, tokens: list[str]) -> None:
@@ -111,9 +154,9 @@ class MarketFeed:
         removed = sorted(set(removed) - self._tokens_of_others(name, old_mode, old_exchange))
         added = sorted(set(new_tokens) - set(old_tokens)) if same else new_tokens
         if removed:
-            ws.unsubscribe(CORRELATION_ID, old_mode, [{"exchangeType": old_exchange, "tokens": removed}])
+            ws.unsubscribe(CORRELATION_ID, old_mode, [{"exchangeType": old_exchange, "tokens": list(removed)}])
         if added:
-            ws.subscribe(CORRELATION_ID, mode, [{"exchangeType": exchange_type, "tokens": added}])
+            ws.subscribe(CORRELATION_ID, mode, [{"exchangeType": exchange_type, "tokens": list(added)}])
 
     def _tokens_of_others(self, name: str, mode: int, exchange_type: int) -> set[str]:
         """Tokens that OTHER groups (same mode and segment) still need."""
@@ -154,12 +197,13 @@ class MarketFeed:
             return
         self.connected = True
         self.last_error = ""
-        ws.subscribe(CORRELATION_ID, QUOTE_MODE, [{"exchangeType": NSE_CM, "tokens": self.tokens}])
+        # Copies: the SDK keeps these lists and appends other groups' tokens to them.
+        ws.subscribe(CORRELATION_ID, QUOTE_MODE, [{"exchangeType": NSE_CM, "tokens": list(self.tokens)}])
         for name, (mode, exchange_type, tokens) in self.groups.items():
             if not tokens:
                 continue
             try:  # a problem with an extra group must never affect the equity subscription
-                ws.subscribe(CORRELATION_ID, mode, [{"exchangeType": exchange_type, "tokens": tokens}])
+                ws.subscribe(CORRELATION_ID, mode, [{"exchangeType": exchange_type, "tokens": list(tokens)}])
                 logger.info("Market feed group %s: %d tokens", name, len(tokens))
             except Exception as exc:
                 logger.warning("Market feed group %s could not subscribe: %s", name, exc)

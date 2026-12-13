@@ -39,7 +39,10 @@ logger = logging.getLogger(__name__)
 FEED_DOWN_AFTER = timedelta(minutes=2)
 FEED_SILENT_AFTER = timedelta(seconds=60)  # no ticks for this long counts as "not OK"
 LOOP_STUCK_AFTER = timedelta(seconds=60)
-WARMUP_FAILING_ATTEMPTS = 3
+# "Warm-up still failing" is only sent when it matters (11 Dec 2026: too noisy):
+# at least this many symbols failing at once, OR one symbol failing for this long.
+WARMUP_ALERT_SYMBOLS = 5
+WARMUP_ALERT_AFTER = timedelta(minutes=15)
 
 
 class AlertMonitor:
@@ -95,6 +98,16 @@ class AlertMonitor:
         if c2 is not None:
             pnl[OPTIONS_C2_TRACK] = float(c2.executor.realised_pnl_today)
         return pnl
+
+    def executors(self) -> dict[str, Any]:
+        """track -> its paper executor (in-memory trades for the summary when MongoDB is down)."""
+        found: dict[str, Any] = {EQUITY_TRACK: self.live.engine.executor}
+        for track, side in ((OPTIONS_TRACK, self.options), (OPTIONS_C2_TRACK, self.options_c2),
+                            (OPTIONS_C3_TRACK, self.options_c3)):
+            inner = getattr(side, "track", None)
+            if inner is not None:
+                found[track] = inner.executor
+        return found
 
     def _check_feed(self, now: datetime) -> None:
         market_open, market_close = market_open_at(now), market_close_at(now)
@@ -173,13 +186,19 @@ class AlertMonitor:
         retrier = getattr(self.live, "warmup_retrier", None)
         if retrier is None:
             return
-        failing = retrier.failing(WARMUP_FAILING_ATTEMPTS)
-        if failing:
+        since = retrier.failing_since()
+        failing = sorted(since)
+        long_failing = sorted(s for s, t in since.items() if now - ensure_utc(t) > WARMUP_ALERT_AFTER)
+        if len(failing) >= WARMUP_ALERT_SYMBOLS or long_failing:
             shown = ", ".join(failing[:10]) + (f" and {len(failing) - 10} more" if len(failing) > 10 else "")
+            minutes = int(WARMUP_ALERT_AFTER.total_seconds() // 60)
             self.alerts.problem("warmup", "Warm-up still failing for some symbols", [
-                f"{len(failing)} symbol(s) after {WARMUP_FAILING_ATTEMPTS}+ retries: {shown}",
+                f"{len(failing)} symbol(s) failing: {shown}",
+                f"Failing for more than {minutes} minutes: {', '.join(long_failing)}" if long_failing else "",
                 "These symbols are not traded until their history loads. Retries continue."],
                 track=EQUITY_TRACK)
+        elif failing:
+            return  # a few short failures: no message (not even "resolved")
         else:
             self.alerts.resolved("warmup", ["All symbols are warmed up now (or retries ended)."],
                                  track=EQUITY_TRACK)

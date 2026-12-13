@@ -113,6 +113,9 @@ class PaperExecutor:
         self._day: date | None = None
         self.trades_today = 0
         self.realised_pnl_today = 0.0
+        # Today's closed trades, kept in memory too: the 15:31 summary uses them when
+        # MongoDB is down (11 Dec 2026).
+        self.closed_today: list[PaperTrade] = []
         self.listener = listener
         self.run_id: str | None = None  # set by the trade journal; saved on every trade
 
@@ -279,6 +282,7 @@ class PaperExecutor:
         self._day = today
         self.trades_today = trades_today
         self.realised_pnl_today = sum(t.net_pnl for t in trades)
+        self.closed_today = list(trades)
 
     def _try_enter(self, pending: PendingEntry, reference_price: float, now: datetime) -> None:
         signal = pending.signal
@@ -374,6 +378,7 @@ class PaperExecutor:
         ))
         del self._open[pos.symbol]
         self.realised_pnl_today += net
+        self.closed_today.append(trade)
         self.repos.positions.upsert(Position(
             symbol=pos.symbol, quantity=0, avg_price=pos.entry_price, stop_loss=pos.stop_loss,
             target=pos.target, last_price=reference_price, signal_id=pos.signal_id,

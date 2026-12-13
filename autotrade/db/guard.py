@@ -75,10 +75,18 @@ class PendingWrite:
 
 
 def _jsonable(value: Any) -> Any:
+    """Make a queued write's argument JSON-friendly. Lists are converted item by item
+    (11 Dec 2026: a list of candles was saved as text instead of as JSON)."""
     if hasattr(value, "model_dump"):
         return value.model_dump(mode="json")
     if hasattr(value, "to_dict"):  # pandas DataFrame
         return f"<{type(value).__name__} with {len(value)} rows>"
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, datetime):
+        return value.isoformat()
     return value
 
 

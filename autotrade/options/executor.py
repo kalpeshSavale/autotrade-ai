@@ -116,6 +116,7 @@ class OptionsPaperExecutor:
         self.position: OptionPosition | None = None
         self.trades_today = 0
         self.realised_pnl_today = 0.0
+        self.closed_today: list[PaperTrade] = []  # for the 15:31 summary when MongoDB is down
         self._day: date | None = None
         self.run_id: str | None = None  # set by the trade journal; saved on every trade
 
@@ -195,6 +196,7 @@ class OptionsPaperExecutor:
         self.repos.paper_trades.insert(trade)
         pos.last_price = planned_price
         self.realised_pnl_today += trade.net_pnl
+        self.closed_today.append(trade)
         self._save_position(status="CLOSED", realized=trade.net_pnl)
         self.position = None
         return trade
@@ -242,6 +244,7 @@ class OptionsPaperExecutor:
             logger.warning("Options track: could not reload today's counters (MongoDB unavailable)")
             return
         self.realised_pnl_today = sum(t.net_pnl for t in trades)
+        self.closed_today = list(trades)
         self._day = today
 
     def restore(self, position: OptionPosition) -> None:

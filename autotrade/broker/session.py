@@ -61,6 +61,25 @@ def login(
     except Exception as exc:
         raise LoginError(redact(f"{type(exc).__name__}: {exc}", settings)) from None
 
+    return session_from_response(settings, gateway, response)
+
+
+def relogin(settings: Settings, session: BrokerSession,
+            totp_factory: Callable[[str], str] = lambda secret: pyotp.TOTP(secret).now()) -> BrokerSession:
+    """Log in again on the SAME read-only gateway, for fresh jwt and feed tokens (used
+    when the price feed reconnects). Raises LoginError; the caller keeps the old session."""
+    assert settings.angel_pin and settings.angel_totp_secret and settings.angel_client_code
+    try:
+        response: Any = session.gateway.login(
+            settings.angel_client_code, settings.angel_pin.get_secret_value(),
+            totp_factory(settings.angel_totp_secret.get_secret_value()))
+    except Exception as exc:
+        raise LoginError(redact(f"{type(exc).__name__}: {exc}", settings)) from None
+    return session_from_response(settings, session.gateway, response)
+
+
+def session_from_response(settings: Settings, gateway: ReadOnlyGateway, response: Any) -> BrokerSession:
+    """Check a login answer and build the session from its tokens."""
     if not isinstance(response, dict) or response.get("status") is not True:
         message = response.get("message", "") if isinstance(response, dict) else "unexpected response"
         code = response.get("errorcode", "") if isinstance(response, dict) else ""

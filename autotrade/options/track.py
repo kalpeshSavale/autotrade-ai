@@ -61,6 +61,7 @@ from autotrade.execution.costs import ChargeBreakdown
 from autotrade.journal.recorder import TradeJournal
 from autotrade.options.contracts import OptionContract, OptionsUniverse, OptionType
 from autotrade.options.executor import LOTS_PER_TRADE, OptionPosition, OptionsPaperExecutor
+from autotrade.options.shared_feed import SharedStrikes
 from autotrade.options.profiles import EXPERIMENT_NOTE, OPTIONS_C, OptionsProfile
 from autotrade.options.quotes import Quote, parse_message
 from autotrade.options.snapshot import market_snapshot, signal_snapshot
@@ -112,6 +113,7 @@ class OptionsTrack:
         spot_fallback: Callable[[], float | None] | None = None,  # read-only LTP of the index
         started_at: datetime | None = None,
         profile: OptionsProfile = OPTIONS_C,
+        strikes: SharedStrikes | None = None,  # ONE strike subscription shared by all options tracks
     ) -> None:
         self.profile = profile
         self.name = profile.track  # "options_c" or "options_c3"
@@ -138,8 +140,7 @@ class OptionsTrack:
         self.pending_entry: PendingEntry | None = None
         self.pending_exit: tuple[str, datetime] | None = None  # (reason, since)
         self.stopped_reason: str | None = None  # set when the track stops for the day
-        self.subscribed_atm: float | None = None
-        self.subscribed_tokens: list[str] = []
+        self.strikes = strikes or SharedStrikes(universe, feed, settings.options_strikes_each_side)
         self._next_kill_check: datetime | None = None
         self.candles_processed = 0
         self.signals_today = 0
@@ -225,10 +226,8 @@ class OptionsTrack:
         """Futures + index (QUOTE) now; strikes once the spot price is known."""
         if self.feed is None:
             return
-        prefix = self.profile.feed_prefix
-        self.feed.set_group(f"{prefix}_futures", QUOTE_MODE, NSE_FO, [self.universe.future.token])
-        self.feed.set_group(f"{prefix}_index", QUOTE_MODE, NSE_CM, [self.universe.index.token])
-        self._refresh_strikes(force=True)
+        self.strikes.subscribe_base()  # same group names for every options track
+        self._refresh_strikes()
 
     # ------------------------------------------------------------ live data
 
@@ -247,7 +246,7 @@ class OptionsTrack:
             self._on_future_tick(q)
         elif q.exchange_type == NSE_CM and q.token == self.universe.index.token:
             self.spot = q
-            self._refresh_strikes()
+            self._refresh_strikes(now=ensure_utc(q.timestamp))
         elif q.exchange_type == NSE_FO and q.token in self.options_by_token:
             self.quotes[q.token] = q
             pos = self.executor.position
@@ -395,7 +394,7 @@ class OptionsTrack:
         if spot is not None:
             atm = self.universe.atm_strike(spot)
             pending.contract, pending.spot = self.universe.contract(atm, pending.option_type), spot
-            self._refresh_strikes(spot=spot)
+            self._refresh_strikes(spot=spot, now=now)
         if pending.contract is None:
             return  # wait for a spot price
         contract = pending.contract
@@ -571,7 +570,7 @@ class OptionsTrack:
             f"{rupees(self.executor.realised_pnl_today, True)}"), symbol=trade.symbol, reason=reason,
             net_pnl=trade.net_pnl, price=fill, quantity=trade.quantity, gross_pnl=trade.gross_pnl,
             charges=trade.charges, at=at)
-        self._refresh_strikes()
+        self._refresh_strikes(now=at)
         if self.daily_max_loss is None:
             return  # options_c3: no daily limit
         if reason == "DAILY_LOSS" or self.executor.realised_pnl_today <= -self.daily_max_loss:
@@ -616,22 +615,27 @@ class OptionsTrack:
 
     # ------------------------------------------------------------ subscriptions
 
-    def _refresh_strikes(self, spot: float | None = None, force: bool = False) -> None:
-        """Subscribe ATM +/- N strikes (CE and PE) around spot, plus the held option."""
+    @property
+    def subscribed_atm(self) -> float | None:
+        return self.strikes.atm
+
+    @property
+    def subscribed_tokens(self) -> list[str]:
+        return self.strikes.tokens
+
+    def _refresh_strikes(self, spot: float | None = None, force: bool = False,
+                         now: datetime | None = None) -> None:
+        """Keep the SHARED strike set (ATM +/- N, with hysteresis, at most one ATM move per
+        minute) around spot; the held option and the option being bought are added at once."""
+        needed = []
+        if self.executor.position is not None:
+            needed.append(self.executor.position.contract.token)
+        pending = self.pending_entry
+        if pending is not None and pending.contract is not None:
+            needed.append(pending.contract.token)
+        self.strikes.require(self.name, needed)
         price = spot if spot is not None else (self.spot.ltp if self.spot else None)
-        if price is None:
-            return
-        atm = self.universe.atm_strike(price)
-        held = self.executor.position.contract.token if self.executor.position else None
-        if atm == self.subscribed_atm and not force and (held is None or held in self.subscribed_tokens):
-            return
-        tokens = [o.token for o in self.universe.strikes_around(atm, self.settings.options_strikes_each_side)]
-        if held is not None and held not in tokens:
-            tokens.append(held)
-        self.subscribed_atm, self.subscribed_tokens = atm, sorted(tokens)
-        if self.feed is not None:
-            self.feed.set_group(f"{self.profile.feed_prefix}_strikes", SNAP_QUOTE_MODE, NSE_FO, self.subscribed_tokens)
-        logger.info("%s strikes: ATM %g, %d tokens", self.tag, atm, len(tokens))
+        self.strikes.update(price, now=now, force=force)
 
     # ------------------------------------------------------------ helpers
 

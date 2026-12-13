@@ -59,7 +59,9 @@ autotrade_ai/
 │   ├── check_setup.py         PASS/FAIL table: .env keys, MongoDB, login, RELIANCE candles
 │   ├── refresh_nifty50.py     Update config/nifty50.csv from NSE's official list
 │   ├── run_paper_trader.py    LIVE PAPER trader for the market day (no real orders)
-│   └── daily_report.py        Print a day's paper trades and total P&L after charges
+│   ├── daily_report.py        Print a day's paper trades and total P&L after charges
+│   ├── replay_unsaved_writes.py  Save records left in logs\unsaved_db_writes_*.jsonl
+│   └── api_usage_report.py    Angel One API calls per endpoint and caller, from a log
 ├── config/                    Non-secret configuration files
 │   └── nifty50.csv            Current NIFTY 50 symbols
 ├── data_cache/                Downloaded files (scrip master), not committed
@@ -191,6 +193,18 @@ list (the daily loss limit is unchanged). Add or remove days on the panel's Repo
 ```
 
 Every change is written to the audit log (`stats_exclusion.added` / `.removed`).
+
+## Records not saved during a MongoDB outage
+
+If MongoDB is still down when the trader stops, the waiting records (paper orders, trades,
+position closes, signals, journal lines) are written to `logs\unsaved_db_writes_<date>.jsonl`.
+The trader saves them by itself at the next start, BEFORE restart recovery, and moves the file
+to `logs\replayed\`. To do it by hand (running it twice never creates a duplicate):
+
+```powershell
+.\.venv\Scripts\python.exe scripts\replay_unsaved_writes.py logs\unsaved_db_writes_2026-12-11.jsonl --dry-run
+.\.venv\Scripts\python.exe scripts\replay_unsaved_writes.py logs\unsaved_db_writes_2026-12-11.jsonl --apply
+```
 
 ## Safety design
 

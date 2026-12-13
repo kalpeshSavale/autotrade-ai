@@ -66,6 +66,7 @@ class WarmupRetrier:
         self._loads: dict[str, LoadFn] = {}  # symbol -> its own load (gap fills)
         self._unapplied: set[str] = set()  # downloaded, not yet handed to the engine
         self.last_error: dict[str, str] = {}
+        self._failing_since: dict[str, datetime] = {}  # first failed retry of a symbol still not loaded
         self.ready: queue.Queue[tuple[str, pd.DataFrame, int, str]] = queue.Queue()
         self._stop = threading.Event()
         self._sleep = sleep or self._stop.wait
@@ -107,6 +108,11 @@ class WarmupRetrier:
             todo = sorted(self._todo)
         return [s for s in todo if self._attempts.get(s, 0) >= min_attempts]
 
+    def failing_since(self) -> dict[str, datetime]:
+        """symbol -> when its first background retry failed (only symbols still not loaded)."""
+        with self._lock:
+            return {s: t for s, t in self._failing_since.items() if s in self._todo}
+
     # ------------------------------------------------------------ background side
 
     def run_once(self) -> int:
@@ -135,6 +141,8 @@ class WarmupRetrier:
                 wait = min(self.first_wait * 2 ** self._attempts[symbol], self.max_wait)
                 self._next_try[symbol] = ensure_utc(self.clock()) + timedelta(seconds=wait)
                 self.last_error[symbol] = short_error(exc)
+                with self._lock:
+                    self._failing_since.setdefault(symbol, ensure_utc(self.clock()))
                 logger.info("Warm-up retry %d for %s failed (%s); next try in %ds",
                             self._attempts[symbol], symbol, self.last_error[symbol], wait)
                 continue
@@ -142,6 +150,7 @@ class WarmupRetrier:
             with self._lock:  # still "waiting" (no signals) until apply_ready() used it
                 self._todo.pop(symbol, None)
                 self._loads.pop(symbol, None)
+                self._failing_since.pop(symbol, None)
                 self._unapplied.add(symbol)
             self.ready.put((symbol, frame, self._attempts[symbol], kind))
             done += 1

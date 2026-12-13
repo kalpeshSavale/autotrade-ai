@@ -26,6 +26,7 @@ from typing import Any, Callable
 
 from SmartApi.smartConnect import SmartConnect
 
+from autotrade.broker.api_budget import installed_budget
 from autotrade.errors import LiveTradingDisabledError
 
 # --- Layer 1: SDK methods the gateway is allowed to call -------------------
@@ -202,6 +203,9 @@ class ReadOnlyGateway:
         method = getattr(self._client, sdk_method)
         if sdk_method == "getfeedToken":  # no network call
             return method(*args, **kwargs)
+        budget = installed_budget()  # ONE request budget for the whole program (api_budget.py)
+        if budget is not None:
+            budget.acquire(sdk_method)
         return call_with_timeout(method, self.timeout_seconds, sdk_method, *args, **kwargs)
 
     # ---- allowed read-only actions ----
