@@ -107,6 +107,7 @@ from autotrade.options.profiles import OPTIONS_C, OPTIONS_C2, OPTIONS_C3, Option
 from autotrade.options.setup import build_options_track  # noqa: E402
 from autotrade.options.shared_feed import OptionsShared  # noqa: E402
 from autotrade.options.startup_wait import RateLimitWait  # noqa: E402
+from autotrade.risk.settings_validator import worst_case_conflicts  # noqa: E402
 from autotrade.reports.daily_report import (build_daily_report, format_daily_report,  # noqa: E402
                                             format_memory_summary)
 from autotrade.db.models import EQUITY_TRACK  # noqa: E402
@@ -225,6 +226,28 @@ def memory_summary(alerts: AlertManager, track: str, executor: object, pnl: floa
     alerts.daily_summary(track, len(trades), wins, gross, charges, net, note=MEMORY_NOTE)
 
 
+def apply_settings_check(settings: object, profiles: list, alerts: AlertManager) -> tuple[list, str | None]:
+    """Start-up worst-case settings check (risk/settings_validator.py). Returns the options
+    profiles that may start, and a refusal message if the EQUITY track conflicts."""
+    conflicts = {r.track: r for r in worst_case_conflicts(settings)}  # type: ignore[arg-type]
+    if EQUITY_TRACK in conflicts:
+        message = conflicts[EQUITY_TRACK].message()
+        print(f"REFUSED (settings): {message}")
+        logging.getLogger(__name__).error("Trader not started: %s", message)
+        alerts.send("Trader NOT started: settings conflict", [message, "Fix it on the panel's Settings page."])
+        return profiles, message
+    allowed = []
+    for profile in profiles:
+        risk = conflicts.get(profile.track)
+        if risk is None:
+            allowed.append(profile)
+            continue
+        print(f"WARNING (settings): {risk.message()} The {profile.tag} track is NOT started.")
+        logging.getLogger(__name__).error("%s not started: %s", profile.tag, risk.message())
+        alerts.options_disabled(f"settings conflict: {risk.message()}", profile.track)
+    return allowed, None
+
+
 def wait_until(target_utc: object, max_seconds: float = 120) -> None:
     """Wait (1-second steps, Ctrl+C stops the wait) until target_utc, at most max_seconds."""
     deadline = time.monotonic() + max_seconds
@@ -305,6 +328,12 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
     notifier = create_notifier(settings)
     alerts = AlertManager.from_settings(settings, notifier)
     options_profiles = [p for p in (OPTIONS_C, OPTIONS_C2, OPTIONS_C3) if p.enabled(settings)]
+    # Worst-case check: ONE losing trade must fit in each track's daily loss limit
+    # (options_c3 exempt). Equity conflict -> no start; options conflict -> that track is off.
+    options_profiles, refusal = apply_settings_check(settings, options_profiles, alerts)
+    if refusal is not None:
+        notifier.close(timeout=10)  # type: ignore[attr-defined]
+        return 1
     tracks = [EQUITY_TRACK] + [p.track for p in options_profiles]
     # "Bot STARTED" is sent once today's state has been read from MongoDB (below).
 

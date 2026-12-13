@@ -40,6 +40,7 @@ from autotrade.panel.report_tables import (TRACKS, comparison_tables, daily_rows
 from autotrade.panel.settings_form import (DISPLAY_ONLY, GROUPS, STRATEGY_GROUP, field_spec,  # noqa: E402
                                            range_text)
 from autotrade.panel.settings_service import apply_changes, move_env_settings  # noqa: E402
+from autotrade.risk.settings_validator import track_risks  # noqa: E402
 from autotrade.panel.status import collect_home, in_market_hours, ist_text  # noqa: E402
 from autotrade.risk.risk_manager import RiskManager  # noqa: E402
 from autotrade.settings_store import (SOURCE_FILE, SettingsChangeError, field_sources, settings_path,  # noqa: E402
@@ -312,6 +313,7 @@ def page_settings(ctx: Any) -> None:
     st.info("Changes are saved to config/settings.json and **apply at the next start** of the bot. "
             "Secrets stay in .env and are never shown here.")
     st.markdown("Execution mode: **PAPER** (locked — live trading needs a separate reviewed phase).")
+    show_worst_case(settings)
     try:
         sources = field_sources()
         ignored = ignored_file_keys()
@@ -370,6 +372,25 @@ def page_settings(ctx: Any) -> None:
                 st.warning("The market is OPEN: a restart pauses trading for a few minutes.")
             if st.button("⟳ Restart now", disabled=not ok, key="restart_settings"):
                 bot_action(ctx, "restart")
+
+
+def show_worst_case(settings: Settings) -> None:
+    """Current settings (also a hand-edited settings.json): does one losing trade fit in each
+    track's daily loss limit? A conflict is shown in red with the minimum limit needed."""
+    try:
+        risks = track_risks(settings)
+    except Exception as exc:  # noqa: BLE001 - only a display
+        st.warning(f"Worst-case check could not run: {safe(short_error(exc))}")
+        return
+    for risk in risks:
+        if not risk.ok:
+            st.error("Settings conflict — " + safe(risk.message()))
+    with st.expander("Worst case of one trade vs daily loss limit (options_c3: exempt, no limits by design)"):
+        for risk in risks:
+            mark = "OK" if risk.ok else "CONFLICT"
+            st.markdown(f"- **{risk.track}**: worst case Rs {risk.worst_case:,.2f} (stop Rs {risk.stop_loss:,.2f} + "
+                        f"slippage Rs {risk.slippage:,.2f} + charges Rs {risk.charges:,.2f}) vs daily limit "
+                        f"Rs {risk.daily_limit:,.2f} — **{mark}**")
 
 
 def save_group(ctx: Any, values: dict[str, Any], strategy_confirmed: bool) -> None:

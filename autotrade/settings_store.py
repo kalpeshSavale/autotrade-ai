@@ -5,8 +5,9 @@ Used by the control panel. The rules:
   MongoDB URI, Telegram token/chat id, panel password) stay in .env, and
   EXECUTION_MODE can never be changed (paper only). Trying raises an error.
 * Every change is checked with the normal Settings rules (same ranges, entry
-  times in order, ...) BEFORE anything is written. Nothing is saved if one
-  value is wrong.
+  times in order, ...) AND the worst-case check (one losing trade must fit in
+  the track's daily loss limit, risk/settings_validator.py) BEFORE anything is
+  written. Nothing is saved if one value is wrong.
 * The file is written atomically (temporary file, then rename), so a crash in
   the middle can never leave half a file behind.
 * Priority when the bot starts: settings.json > .env > defaults. A value still
@@ -25,6 +26,7 @@ from dotenv import dotenv_values
 from pydantic import BaseModel, SecretStr, ValidationError
 
 import autotrade.config as config
+from autotrade.risk.settings_validator import conflict_problems
 from autotrade.config import (ENV_ALIASES, LOCKED_SETTINGS, SECRET_SETTINGS, Settings, file_settable,
                               read_settings_file)
 
@@ -132,7 +134,7 @@ def validate(changes: Mapping[str, Any]) -> Settings:
     """The settings the bot WOULD use after these changes. Raises SettingsChangeError."""
     _check_names(changes)
     try:
-        return Settings(**dict(changes))  # same sources as the bot; changes win
+        candidate = Settings(**dict(changes))  # same sources as the bot; changes win
     except ValidationError as exc:
         problems: dict[str, str] = {}
         for error in exc.errors():
@@ -141,6 +143,11 @@ def validate(changes: Mapping[str, Any]) -> Settings:
             message = str(error.get("msg", "invalid value")).removeprefix("Value error, ")
             problems[name] = f"{problems[name]}; {message}" if name in problems else message
         raise SettingsChangeError(problems) from None
+    # One losing trade must not be able to break a track's daily loss limit (options_c3 exempt).
+    conflicts = conflict_problems(candidate)
+    if conflicts:
+        raise SettingsChangeError(conflicts)
+    return candidate
 
 
 def diff(current: Settings, changes: Mapping[str, Any], candidate: Settings) -> list[SettingChange]:

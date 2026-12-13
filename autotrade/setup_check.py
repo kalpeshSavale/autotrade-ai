@@ -204,6 +204,20 @@ def check_mongo_with_atlas(settings: Settings, client_factory: Callable[..., Any
     return rows + [result]
 
 
+WORST_CASE_CHECK = "Worst case vs daily limits"
+
+
+def check_worst_case(settings: Settings) -> CheckResult:
+    """One losing trade must fit in each track's daily loss limit (options_c3 exempt).
+    Equity conflict = FAIL (the trader would refuse to start); options = WARN (that track is off)."""
+    from autotrade.risk.settings_validator import worst_case_conflicts
+    conflicts = worst_case_conflicts(settings)
+    if not conflicts:
+        return CheckResult(name=WORST_CASE_CHECK, status="PASS", detail="every checked track fits its daily limit")
+    status: Status = "FAIL" if any(r.track == "equity_a" for r in conflicts) else "WARN"
+    return CheckResult(name=WORST_CASE_CHECK, status=status, detail=" | ".join(r.message() for r in conflicts))
+
+
 def run_checks(
     env_path: Path = Path(".env"),
     settings_factory: Callable[[], Settings] = Settings,
@@ -223,6 +237,7 @@ def run_checks(
                                     f"{TEST_SYMBOL} 5-min candles")]
 
     results.append(check_env_keys(settings))
+    results.append(check_worst_case(settings))
     missing = missing_keys(settings)
 
     if "MONGODB_URI" in missing:

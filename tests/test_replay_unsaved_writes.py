@@ -281,7 +281,10 @@ def test_script_dry_run_then_apply(db, tmp_path, capsys) -> None:
     assert "Nothing to do" in capsys.readouterr().out
 
 
-REAL_FILE = Path(__file__).resolve().parent.parent / "logs" / "unsaved_db_writes_2026-12-11.jsonl"
+_LOGS = Path(__file__).resolve().parent.parent / "logs"
+REAL_FILE = next((p for p in (_LOGS / "unsaved_db_writes_2026-12-11.jsonl",
+                              _LOGS / "replayed" / "unsaved_db_writes_2026-12-11.jsonl") if p.exists()),
+                 _LOGS / "unsaved_db_writes_2026-12-11.jsonl")
 
 
 @pytest.mark.skipif(not REAL_FILE.exists(), reason="the real 11 Dec file is only on the trading PC")
