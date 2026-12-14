@@ -30,6 +30,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from autotrade.broker.rest_ltp import REST_SOURCE
 from autotrade.config import ALLOWED_EXECUTION_MODE, Settings
 from autotrade.db.guard import DatabaseUnavailable
 from autotrade.db.models import OPTIONS_TRACK, OPTIONS_TRACKS, PaperOrder, PaperTrade, Position, Signal
@@ -185,7 +186,8 @@ class OptionsPaperExecutor:
                 **self._contract_details(pos.contract), "stops": self.use_stops, "entry": pos.entry_snapshot,
                 "exit": dict(exit_snapshot or {}),
                 **trade_moves(pos.entry_snapshot, exit_snapshot or {}),
-                **({"plan": pos.plan} if pos.plan else {})},
+                **({"plan": pos.plan} if pos.plan else {}),
+                **({"price_source": REST_SOURCE} if REST_SOURCE in fill_source else {})},
             run_id=self.run_id, strategy_version_id=pos.strategy_version_id,
             time_in_trade_sec=seconds_between(pos.entry_time, at),
             excursion_partial=pos.excursion_partial,

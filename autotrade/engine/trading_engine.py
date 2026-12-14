@@ -32,6 +32,7 @@ from typing import Any, Iterable
 
 import pandas as pd
 
+from autotrade.broker.rest_ltp import REST_SOURCE
 from autotrade.config import Settings
 from autotrade.data.candle_aggregator import QuoteTick
 from autotrade.data.candles import CANDLE_COLUMNS, empty_candle_frame
@@ -44,6 +45,7 @@ from autotrade.engine.reporter import EventReporter, plural
 from autotrade.engine.state_recovery import RecoveryReport, recover_state
 from autotrade.execution.paper_executor import PaperExecutor
 from autotrade.journal.recorder import TradeJournal
+from autotrade.risk.risk_manager import FEED_DOWN_REASON
 from autotrade.strategy.base import Strategy
 from autotrade.timeutils import ensure_utc, ist_today
 
@@ -159,6 +161,19 @@ class TradingEngine:
                 self.reporter.info(f"{' ' * 8}Square-off {self.settings.square_off_time:%H:%M} IST: "
                                    f"all paper positions closed")
 
+    def on_rest_price(self, symbol: str, price: float, at: datetime) -> None:
+        """A REST price while the websocket feed is down (engine/rest_exits.py): exits
+        of open positions only (stop-loss, target, square-off), marked "REST fallback".
+        It is NOT stored as a tick, so it never fills an entry."""
+        ex = self.executor
+        if symbol not in ex.open_positions:
+            return
+        had_positions = bool(ex.open_positions)
+        ex.check_exit_price(symbol, price, at, REST_SOURCE)
+        if had_positions and not ex.open_positions and ex.risk.is_square_off_time(at):
+            self.reporter.info(f"{' ' * 8}Square-off {self.settings.square_off_time:%H:%M} IST: "
+                               f"all paper positions closed")
+
     def _ticks_covered(self, candle: Candle) -> bool:
         """True if live ticks for this symbol arrived during/after this candle,
         so its stop-loss/target were already checked tick by tick."""
@@ -234,6 +249,10 @@ class TradingEngine:
             for signal in signals:
                 self.repos.signals.insert(signal)
                 self.reporter.signal(signal)
+                if not ex.risk.feed_ok():  # price feed down: fail closed at once (FEED_DOWN)
+                    self.reporter.skipped(signal, FEED_DOWN_REASON, at=end)
+                    self.journal.skipped(signal, FEED_DOWN_REASON, end)
+                    continue
                 if not ex.submit_signal(signal):
                     why = "already have an open position or a pending entry in this symbol"
                     self.reporter.skipped(signal, why, at=end)

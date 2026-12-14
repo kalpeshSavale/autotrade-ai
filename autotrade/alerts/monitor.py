@@ -110,6 +110,8 @@ class AlertMonitor:
         return found
 
     def _check_feed(self, now: datetime) -> None:
+        if getattr(self.live, "feed_health", None) is not None:
+            return  # FeedHealth + FeedAlerts send the feed alerts (with a network diagnosis)
         market_open, market_close = market_open_at(now), market_close_at(now)
         if not (market_open <= now < market_close):
             self._feed_bad_since = None

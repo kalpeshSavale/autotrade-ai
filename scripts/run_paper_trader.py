@@ -49,6 +49,20 @@ Robustness (10 Dec 2026 fixes):
   * small mid-day gaps are filled one symbol at a time in the background;
   * "Bot STARTED" lists each track's P&L, trades, kill switch and open positions.
 
+Price feed loss (14 Dec 2026 fixes, autotrade/engine/feed_health.py):
+  * no live price for 60 s: NEW ENTRIES BLOCKED on all tracks (skip reason FEED_DOWN)
+    until prices have been healthy for 2 minutes;
+  * meanwhile open paper positions are checked with REST prices (one shared poller,
+    at most one request every 5 s, inside the shared request budget); such exits are
+    marked "price source: REST fallback";
+  * the Telegram alert includes a DNS + TCP (port 443) test of the feed host
+    ("network OK / feed host unreachable"), at the start and every 10 minutes;
+    "Price feed BACK" says how long it was down;
+  * after 10 minutes: fresh login + new feed token + new socket; after 30 minutes the
+    trader exits with code 5 so start_trading_day.ps1 / systemd restart it (never
+    while an options exit is still pending);
+  * today's feed downtime and FEED_DOWN skips are in the 15:31 summary and the report.
+
 Graceful stop (control panel): the trader looks for logs/stop_requested.flag every
 few seconds (and treats SIGTERM from `systemctl stop` the same way). It then stops
 cleanly, writes the final report and exits with code 0, so it is not restarted.
@@ -69,10 +83,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import logzero  # noqa: E402
 
 from autotrade.alerts.manager import ATLAS_HINT, AlertManager  # noqa: E402
+from autotrade.alerts.feed_alerts import FeedAlerts  # noqa: E402
 from autotrade.alerts.monitor import AlertMonitor, LoopWatchdog  # noqa: E402
 from autotrade.alerts.startup_state import collect_startup_state  # noqa: E402
 from autotrade.broker.api_budget import ApiBudget, install_budget  # noqa: E402
 from autotrade.broker.rate_limit_breaker import RateLimitBreaker  # noqa: E402
+from autotrade.broker.rest_ltp import RestLtpPoller, market_data_ltp  # noqa: E402
 from autotrade.console import install_nonblocking_console, restore_console  # noqa: E402
 from autotrade.ops.host_lock import ActiveHostError, HostLock  # noqa: E402
 from autotrade.ops.atlas_recovery import AtlasIpRecovery  # noqa: E402
@@ -94,7 +110,9 @@ from autotrade.db.guard import DbGuard, wait_for_database  # noqa: E402
 from autotrade.db.replay import replay_pending  # noqa: E402
 from autotrade.db.repositories import Repositories  # noqa: E402
 from autotrade.engine.catch_up import GapFiller, gap_load, refresh_open_prices, warm_up  # noqa: E402
-from autotrade.engine.live_session import LiveSession, wait_for_market_open  # noqa: E402
+from autotrade.engine.feed_health import FeedHealth  # noqa: E402
+from autotrade.engine.live_session import FEED_LOST_STOP, LiveSession, wait_for_market_open  # noqa: E402
+from autotrade.engine.rest_exits import RestExitChecker  # noqa: E402
 from autotrade.engine.market_hours import is_weekend, ist_datetime, market_close_at  # noqa: E402
 from autotrade.engine.reporter import EventReporter  # noqa: E402
 from autotrade.engine.trading_engine import TradingEngine  # noqa: E402
@@ -109,8 +127,8 @@ from autotrade.options.setup import build_options_track  # noqa: E402
 from autotrade.options.shared_feed import OptionsShared  # noqa: E402
 from autotrade.options.startup_wait import RateLimitWait  # noqa: E402
 from autotrade.risk.settings_validator import worst_case_conflicts  # noqa: E402
-from autotrade.reports.daily_report import (build_daily_report, format_daily_report,  # noqa: E402
-                                            format_memory_summary)
+from autotrade.reports.daily_report import (SKIPPED_EVENT, build_daily_report, feed_lines,  # noqa: E402
+                                            format_daily_report, format_memory_summary)
 from autotrade.db.models import EQUITY_TRACK  # noqa: E402
 from autotrade.settings_summary import format_settings_summary, unknown_env_keys  # noqa: E402
 from autotrade.settings_store import field_sources, should_move  # noqa: E402
@@ -120,6 +138,7 @@ from autotrade.timeutils import ist_today, utc_now  # noqa: E402
 
 LOG_DIR = Path("logs")
 STALL_EXIT_CODE = 4  # main loop stalled too long: exit so start_trading_day.ps1 restarts us
+FEED_LOST_EXIT_CODE = 5  # price feed down 30 minutes: exit cleanly so the supervisor restarts us
 GAP_FILL_SPACING_SECONDS = 2.0  # gentle catch-up: pause between two background requests
 LOOP_STATUS_FILE = "loop_status.json"  # main-loop / stall state for the control panel
 
@@ -192,9 +211,11 @@ MEMORY_NOTE = ("Built from the trader's memory: MongoDB could not be read. "
 
 
 def send_daily_summaries(alerts: AlertManager, repos: Repositories | None, pnl: dict[str, float],
-                         tracks: list[str], executors: dict[str, object] | None = None) -> None:
+                         tracks: list[str], executors: dict[str, object] | None = None,
+                         feed_health: FeedHealth | None = None) -> None:
     """One Telegram end-of-day summary per track: from MongoDB, or (11 Dec 2026 fix) built
-    from the executors' in-memory trades when MongoDB is down. Never raises."""
+    from the executors' in-memory trades when MongoDB is down. Each one also gives today's
+    price feed downtime and the track's FEED_DOWN skips. Never raises."""
     today = ist_today()
     guard = getattr(repos, "guard", None)
     for track in tracks:
@@ -204,27 +225,38 @@ def send_daily_summaries(alerts: AlertManager, repos: Repositories | None, pnl: 
             if guard is not None and not guard.available:
                 raise RuntimeError("MongoDB unavailable")
             r = build_daily_report(repos, today, track)
-            alerts.daily_summary(track, len(r.trades), r.wins, r.gross_pnl, r.charges, r.net_pnl)
+            alerts.daily_summary(track, len(r.trades), r.wins, r.gross_pnl, r.charges, r.net_pnl,
+                                 extra=feed_lines(r.feed_downtime_seconds, r.feed_outages, r.feed_down_skips))
             continue
         except Exception as exc:
             logging.getLogger(__name__).warning("Daily summary for %s from MongoDB failed (%s); "
                                                 "using the trader's memory", track, short_error(exc))
-        memory_summary(alerts, track, (executors or {}).get(track), pnl.get(track, 0.0))
+        memory_summary(alerts, track, (executors or {}).get(track), pnl.get(track, 0.0),
+                       memory_feed_lines(feed_health, track))
 
 
-def memory_summary(alerts: AlertManager, track: str, executor: object, pnl: float) -> None:
+def memory_feed_lines(feed_health: FeedHealth | None, track: str) -> list[str]:
+    """Feed downtime / FEED_DOWN skips from the trader's memory (MongoDB down)."""
+    if feed_health is None:
+        return []
+    prefix = SKIPPED_EVENT.get(track, "engine.skipped").split(".")[0]
+    return feed_lines(feed_health.downtime_today(utc_now()), feed_health.outages, feed_health.skips[prefix])
+
+
+def memory_summary(alerts: AlertManager, track: str, executor: object, pnl: float,
+                   extra: list[str] | None = None) -> None:
     """End-of-day summary from the executor's in-memory list of today's closed trades."""
     closed = getattr(executor, "closed_today", None)
     if executor is None or closed is None:
         alerts.send("End-of-day summary (from memory; MongoDB could not be read)",
-                    [f"NET P&L today: Rs {pnl:+,.2f}"], track)
+                    [f"NET P&L today: Rs {pnl:+,.2f}", *(extra or [])], track)
         return
     trades = list(closed)
     wins = sum(1 for t in trades if t.net_pnl > 0)
     gross = round(sum(t.gross_pnl for t in trades), 2)
     charges = round(sum(t.charges for t in trades), 2)
     net = round(sum(t.net_pnl for t in trades), 2)
-    alerts.daily_summary(track, len(trades), wins, gross, charges, net, note=MEMORY_NOTE)
+    alerts.daily_summary(track, len(trades), wins, gross, charges, net, note=MEMORY_NOTE, extra=extra or [])
 
 
 def apply_settings_check(settings: object, profiles: list, alerts: AlertManager) -> tuple[list, str | None]:
@@ -357,6 +389,9 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
     client = mongo.create_client(settings)
     session = feed = live = retrier = executor = options = options_c2 = options_c3 = monitor = None
     option_candles = None
+    feed_health: FeedHealth | None = None
+    rest_poller: RestLtpPoller | None = None
+    exit_code = 0
     host_lock: HostLock | None = None
     recorder: RunRecorder | None = None
     watchdog: LoopWatchdog | None = None
@@ -495,13 +530,25 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
         if universe is not None:
             option_candles = build_option_candles(universe, db, guard)
             option_candles.start()
+        side_tracks = [t for t in (options, options_c2, options_c3) if t is not None]
+        # Price feed loss (14 Dec 2026): FEED_DOWN entry block on every track, REST prices for
+        # open positions (ONE poller, max one request / 5 s, shared budget), Telegram alerts
+        # with a DNS/TCP diagnosis, relogin after 10 min, exit (code 5) after 30 min.
+        feed_health = FeedHealth(repos.system_state)
+        reporter.listeners.append(feed_health.on_report)  # FEED_DOWN skips, for the summary
+        for side in side_tracks:
+            side.reporter.listeners.append(feed_health.on_report)
+        rest_poller = RestLtpPoller(market_data_ltp(session.gateway))
+        rest_poller.start()  # idle (no requests) until a position needs a REST price
         live = LiveSession(engine, aggregator, feed, {i.token: i.symbol for i in instruments},
                            reporter, gap_filler=GapFiller(fetcher, by_symbol, reporter,
                                                           background=retrier, background_under=gentle),
                            warmup_retrier=retrier,
-                           side_tracks=[t for t in (options, options_c2, options_c3) if t is not None],
+                           side_tracks=side_tracks,
                            tick_listeners=[option_candles] if option_candles is not None else [],
-                           exit_thread=True)  # prices + exits on their own thread
+                           exit_thread=True,  # prices + exits on their own thread
+                           feed_health=feed_health, feed_alerts=FeedAlerts(alerts),
+                           rest_exits=RestExitChecker(rest_poller, engine, by_symbol, side_tracks))
         if not wait_for_market_open(utc_now, time.sleep, reporter,
                                     heartbeat=lambda at: live.write_heartbeat(at, "waiting_for_open"),
                                     should_stop=watcher.should_stop):
@@ -516,9 +563,11 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
             on_exit=lambda why: exit_after_stall(why, alerts, notifier, guard),
             status_file=LOG_DIR / LOOP_STATUS_FILE)
         engine.executor.risk.loop_status = watchdog
+        engine.executor.risk.feed_status = feed_health  # FEED_DOWN: no entries while the feed is down
         for side in (options, options_c2, options_c3):
             if side is not None:
                 side.track.risk.loop_status = watchdog
+                side.track.risk.feed_status = feed_health
         monitor = AlertMonitor(alerts, live, options, watchdog, options_c3=options_c3, options_c2=options_c2)
         live.watchers.append(monitor)
         watchdog.start()
@@ -527,6 +576,8 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
         stop_reason = live.run(utc_now, should_stop=watcher.should_stop)
         if stop_reason == "stop requested":
             stop_reason = watcher.reason or stop_reason
+        if stop_reason == FEED_LOST_STOP:  # clean exit; the supervisor restarts us
+            exit_code, failed = FEED_LOST_EXIT_CODE, True
     except KeyboardInterrupt:
         stop_reason = "Ctrl+C pressed"
     except StopRequested as exc:
@@ -549,8 +600,12 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
             watchdog.stop()
         if retrier is not None:
             retrier.stop()
+        if rest_poller is not None:
+            rest_poller.stop()
         if feed is not None:
             feed.stop()
+        if feed_health is not None:
+            feed_health.save(utc_now())  # today's downtime (an open outage is continued after a restart)
         if option_candles is not None:
             option_candles.stop()  # writes the last chart candles (dropped if MongoDB is down)
         if live is not None:
@@ -565,12 +620,12 @@ def run(quickedit_off: bool, watcher: StopWatcher | None = None) -> int:
         if repos is not None:
             final_report(repos, guard, executor, stop_reason,
                          options_tracks=[p.track for p in options_profiles])
-        finish_alerts(alerts, notifier, repos, executor, monitor, stop_reason, failed, tracks)
+        finish_alerts(alerts, notifier, repos, executor, monitor, stop_reason, failed, tracks, feed_health)
         try:
             client.close()
         except Exception as exc:
             logging.getLogger(__name__).warning("Closing MongoDB failed: %s", short_error(exc))
-    return 0
+    return exit_code
 
 
 def exit_after_stall(reason: str, alerts: AlertManager, notifier: object, guard: DbGuard) -> None:
@@ -637,7 +692,7 @@ def c2_exit_params(settings: object) -> dict:
 
 def finish_alerts(alerts: AlertManager, notifier: object, repos: Repositories | None,
                   executor: object, monitor: AlertMonitor | None, stop_reason: str, failed: bool,
-                  tracks: list[str]) -> None:
+                  tracks: list[str], feed_health: FeedHealth | None = None) -> None:
     """End-of-day summary (at 15:31, after a normal close), then "bot stopped". Never raises."""
     try:
         if monitor is not None:
@@ -652,7 +707,7 @@ def finish_alerts(alerts: AlertManager, notifier: object, repos: Repositories | 
                 wait_until(ist_datetime(ist_today(now), DAILY_SUMMARY_AT))
             send_daily_summaries(alerts, repos, pnl, tracks,
                                  executors=monitor.executors() if monitor is not None
-                                 else {EQUITY_TRACK: executor})
+                                 else {EQUITY_TRACK: executor}, feed_health=feed_health)
         alerts.stopped(stop_reason, failed, pnl if executor is not None else None)
     except Exception as exc:
         logging.getLogger(__name__).warning("Final alerts failed: %s", short_error(exc))

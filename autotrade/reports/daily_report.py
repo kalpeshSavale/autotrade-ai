@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from autotrade.db.models import EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, PaperTrade, Position
 from autotrade.db.repositories import Repositories
+from autotrade.engine.feed_health import format_duration, read_feed_downtime
 from autotrade.engine.market_hours import ist_clock, ist_datetime
 
 
@@ -30,6 +31,11 @@ class DailyReport(BaseModel):
     entries: int  # paper positions opened that day
     still_open: list[Position]  # positions opened that day that are not closed
     skipped_signals: int
+    # Price feed outages that day (14 Dec 2026): downtime is for the whole trader,
+    # FEED_DOWN skips are this track's signals skipped because the feed was down.
+    feed_downtime_seconds: float = 0.0
+    feed_outages: int = 0
+    feed_down_skips: int = 0
 
     @property
     def gross_pnl(self) -> float:
@@ -55,11 +61,26 @@ def build_daily_report(repos: Repositories, day: date, track: str = EQUITY_TRACK
     still_open = [p for p in repos.positions.find_open(track=track) if start <= p.opened_at < end]
     skipped = repos.audit_log.count({"event": SKIPPED_EVENT[track],
                                      "timestamp": {"$gte": start, "$lt": end}})
+    downtime, outages = read_feed_downtime(repos.system_state, day)
+    feed_skips = repos.signals.count({"track": track, "skip_code": "FEED_DOWN",
+                                      "timestamp": {"$gte": start, "$lt": end}})
     return DailyReport(
         trade_date=day, track=track, trades=trades,
         entries=repos.paper_orders.count_entries_between(start, end, track=track),
         still_open=still_open, skipped_signals=skipped,
+        feed_downtime_seconds=downtime, feed_outages=outages, feed_down_skips=feed_skips,
     )
+
+
+def _downtime(seconds: float, outages: int) -> str:
+    if seconds <= 0 and not outages:
+        return "none"
+    return f"{format_duration(seconds)} ({outages} outage{'s' if outages != 1 else ''})"
+
+
+def feed_lines(downtime_seconds: float, outages: int, feed_skips: int) -> list[str]:
+    """Telegram summary lines about price feed outages."""
+    return [f"Price feed down: {_downtime(downtime_seconds, outages)}", f"FEED_DOWN skips: {feed_skips}"]
 
 
 def format_all_tracks(repos: Repositories, day: date, include_options: bool = True) -> str:
@@ -102,6 +123,8 @@ def format_daily_report(report: DailyReport) -> str:
         f"Closed trades : {count}  (winners {report.wins}, losers {count - report.wins})",
         f"Entries opened: {report.entries}",
         f"Skipped trades: {report.skipped_signals} (see the console log / audit_log for reasons)",
+        f"Feed downtime : {_downtime(report.feed_downtime_seconds, report.feed_outages)}",
+        f"FEED_DOWN     : {report.feed_down_skips} signal(s) skipped because the price feed was down",
         f"Gross P&L     : Rs {_money(report.gross_pnl)}",
         f"Charges       : Rs {_money(report.charges, False)}",
         f"NET P&L       : Rs {_money(report.net_pnl)}  (after all charges)",

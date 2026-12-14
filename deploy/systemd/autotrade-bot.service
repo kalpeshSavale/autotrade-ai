@@ -19,6 +19,7 @@ ExecStart=/opt/autotrade/.venv/bin/python scripts/run_paper_trader.py
 # Exit 0 = finished or stopped from the control panel: no restart.
 # Exit 3 = another trader is already running: no restart.
 # Exit 4 = main loop stalled (or any other error): restart after 2 minutes.
+# Exit 5 = price feed down for 30 minutes (clean stop): restart after 2 minutes.
 Restart=on-failure
 RestartSec=120
 RestartPreventExitStatus=3

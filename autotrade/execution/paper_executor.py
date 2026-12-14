@@ -74,6 +74,9 @@ class OpenPaperPosition(BaseModel):
     high_seen: float | None = None  # highest / lowest price seen while open (MFE/MAE)
     low_seen: float | None = None
     excursion_partial: bool = False  # True if reloaded after a restart (earlier prices unseen)
+    # Where last_price came from: None = live feed / candles, "REST fallback" = REST LTP
+    # while the websocket was down (14 Dec 2026). Saved on the exit as details.price_source.
+    last_price_source: str | None = None
 
     def unrealised_pnl(self) -> float:
         move = self.last_price - self.entry_price
@@ -211,6 +214,21 @@ class PaperExecutor:
         """Remember the latest market price of an open position (no database call)."""
         self._mark(symbol, price)
 
+    def check_exit_price(self, symbol: str, price: float, at: datetime, source: str) -> list[PaperTrade]:
+        """A price from ANOTHER source than the live feed (the REST fallback while the
+        websocket is down): stop-loss / target / square-off of an OPEN position only.
+        It never fills a pending entry. The exit is marked with `source`."""
+        at = ensure_utc(at)
+        position = self._open.get(symbol)
+        if position is None:
+            return []
+        self._roll_day(at)
+        self._mark(symbol, price, source)
+        if self.risk.is_square_off_time(at):
+            return self.square_off_all(at, "SQUARE_OFF")
+        hit = tick_exit(position.direction, position.stop_loss, position.target, price)
+        return [self._exit(position, hit.price, hit.reason, now=at)] if hit is not None else []
+
     def check_global_exits(self, now: datetime, include_square_off: bool = True) -> list[PaperTrade]:
         """Kill switch (or square-off time, if include_square_off): close everything.
         Returns trades closed."""
@@ -250,10 +268,11 @@ class PaperExecutor:
         if self.listener is not None:
             self.listener(kind, data)
 
-    def _mark(self, symbol: str, price: float) -> None:
+    def _mark(self, symbol: str, price: float, source: str | None = None) -> None:
         if symbol in self._open:
             position = self._open[symbol]
             position.last_price = price
+            position.last_price_source = source
             position.see(price)
 
     def _enforce_global_exits(self, now: datetime, include_square_off: bool) -> list[PaperTrade]:
@@ -374,6 +393,7 @@ class PaperExecutor:
             exit_time=now, exit_price=fill, exit_reason=reason,
             stop_loss=pos.stop_loss, target=pos.target, gross_pnl=gross,
             charges=charges_total, charges_breakdown=all_charges.rounded(), net_pnl=net,
+            details={"price_source": pos.last_price_source} if pos.last_price_source else {},
             **self._journal_fields(pos, reference_price, fill, now),
         ))
         del self._open[pos.symbol]
@@ -386,7 +406,8 @@ class PaperExecutor:
             entry_order_id=pos.entry_order_id,
         ))
         self.repos.audit_log.log("paper_exit", symbol=pos.symbol, reason=reason, price=fill,
-                                 gross_pnl=gross, charges=charges_total, net_pnl=net)
+                                 gross_pnl=gross, charges=charges_total, net_pnl=net,
+                                 price_source=pos.last_price_source or "live feed")
         logger.info("PAPER EXIT %s %s @ %.2f: gross %.2f, charges %.2f, net %.2f",
                     pos.symbol, reason, fill, gross, charges_total, net)
         self._notify("exit", trade=trade)

@@ -20,7 +20,9 @@ autotrade_ai/
 │   │   ├── instruments.py     Scrip master download (cached daily) → NSE symbol-to-token map
 │   │   ├── rate_limiter.py    Max N requests per second
 │   │   ├── session.py         Read-only login → tokens for the live price feed
-│   │   └── market_feed.py     SmartWebSocketV2 live prices (QUOTE mode), queue + reconnect
+│   │   ├── market_feed.py     SmartWebSocketV2 live prices (QUOTE mode), queue + reconnect
+│   │   ├── rest_ltp.py        ONE REST price poller (max 1 request / 5 s) used while the feed is down
+│   │   └── feed_diagnostics.py DNS + TCP test of the feed host when the feed is down
 │   ├── data/                  Fetching and caching candles / quotes
 │   │   ├── candles.py         5-minute candle download (rate limit, retries) → UTC DataFrame
 │   │   ├── nifty50.py         Load/refresh the NIFTY 50 list
@@ -42,6 +44,8 @@ autotrade_ai/
 │   │   ├── trading_engine.py  On each closed candle: exits → signals → paper entries; 15:15 square-off
 │   │   ├── state_recovery.py  Restart safety: reload today's positions/P&L, close old-day leftovers
 │   │   ├── live_session.py    Live loop: ticks, candle close, feed reconnect, 30 s heartbeat, 15:30 stop
+│   │   ├── feed_health.py     Feed down > 60 s: block entries (FEED_DOWN), relogin 10 min, exit 30 min
+│   │   ├── rest_exits.py      REST prices for stop-loss/target/time stop while the feed is down
 │   │   ├── catch_up.py        Warm-up, partial/missing candle repair, LTP refresh after restart
 │   │   ├── reporter.py        Console lines, each also saved to MongoDB (audit_log "engine.*")
 │   │   └── market_hours.py    09:15-15:30 IST helpers

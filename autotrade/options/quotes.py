@@ -34,6 +34,9 @@ class Quote(BaseModel):
     timestamp: datetime  # exchange time, UTC
     bid: float | None = None
     ask: float | None = None
+    # True: a REST LTP while the websocket was down (no bid/ask). Exits filled from it
+    # are marked "price source: REST fallback".
+    rest: bool = False
 
 
 def _top_prices(levels: Any) -> list[float]:

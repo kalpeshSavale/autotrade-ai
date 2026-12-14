@@ -22,6 +22,10 @@ How it works:
 * 11 Dec 2026 fix: the SDK keeps (and later appends to) the token lists we pass
   to subscribe(), so every reconnect made our groups bigger (options_futures:
   1 -> 3 -> 5 -> 7 tokens). We now always pass the SDK a COPY.
+* 14 Dec 2026 fix: full_restart() is the escalation after 10 minutes without
+  prices (engine/feed_health.py): it ALWAYS logs in again (not limited to once a
+  minute), takes a new feed token and opens a new socket, and says if the
+  login worked.
 """
 
 from __future__ import annotations
@@ -58,9 +62,10 @@ class FeedSessionRefresher:
         self.logins = 0
         self._last: float | None = None
 
-    def __call__(self) -> BrokerSession:
+    def __call__(self, force: bool = False) -> BrokerSession:
+        """force=True: log in again even if the last login was less than a minute ago."""
         now = self.clock()
-        if self._last is not None and now - self._last < self.min_interval:
+        if not force and self._last is not None and now - self._last < self.min_interval:
             return self.session
         self._last = now
         self.session = self.login_again(self.session)
@@ -138,6 +143,26 @@ class MarketFeed:
             except Exception as exc:  # keep the old tokens; the next reconnect tries again
                 logger.warning("Fresh feed token not available (%s); reconnecting with the old one", exc)
         self.start()
+
+    def full_restart(self) -> str | None:
+        """Escalation (feed down 10 minutes): close the socket, FRESH login + new feed token
+        (always, not rate-limited), new socket. Returns None if the login worked, else the
+        error text (the new socket then uses the old tokens)."""
+        self.stop()
+        error: str | None = "no login function"
+        if self.refresh_session is not None:
+            try:
+                if isinstance(self.refresh_session, FeedSessionRefresher):
+                    self._session = self.refresh_session(force=True)
+                else:
+                    self._session = self.refresh_session()
+                self.session_refreshes += 1
+                error = None
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"[:200]
+                logger.warning("Price feed full restart: fresh login failed (%s)", error)
+        self.start()
+        return error
 
     def set_group(self, name: str, mode: int, exchange_type: int, tokens: list[str]) -> None:
         """Add or change an extra subscription group (e.g. the options strikes).

@@ -15,6 +15,8 @@ Rules (all numbers come from Settings / .env):
 * MongoDB unreachable: NO new entries (fail closed). Open positions are still
   managed; kill-switch states already seen are remembered in memory.
 * Main loop stalled (no progress for 60 s): NO new entries until it moves again.
+* Price feed down for more than 60 s: NO new entries on any track until live prices
+  have been healthy for 2 minutes (FEED_DOWN, see engine/feed_health.py).
 """
 
 from __future__ import annotations
@@ -41,6 +43,9 @@ DATABASE_DOWN_REASON = ("MongoDB is unavailable: new entries are blocked until i
                         "(open positions are still managed)")
 LOOP_STALLED_REASON = ("the main loop is stalled: new entries are blocked until it moves again "
                        "(stop-loss/target/time-stop exits keep running on the tick thread)")
+# Matched by journal/skip_codes.py ("price feed is down" -> FEED_DOWN): keep the words.
+FEED_DOWN_REASON = ("the price feed is down: new entries are blocked until live prices have been "
+                    "healthy for 2 minutes (open positions are checked with REST prices)")
 
 
 class DatabaseStatus(Protocol):
@@ -91,6 +96,8 @@ class RiskManager:
         self.db_status = db_status
         # Main-loop health (the stall monitor). None = always OK (tests, backtests).
         self.loop_status: DatabaseStatus | None = None
+        # Price feed health (engine/feed_health.py). None = always OK (tests, backtests).
+        self.feed_status: DatabaseStatus | None = None
         # Last known kill-switch states, used while MongoDB can't be read.
         self._manual_kill_last = False
         self._daily_loss_day: date | None = None
@@ -101,6 +108,10 @@ class RiskManager:
     def loop_ok(self) -> bool:
         """False while the main loop is stalled: no new entries then (fail closed)."""
         return self.loop_status is None or self.loop_status.available
+
+    def feed_ok(self) -> bool:
+        """False while the price feed is down (or not yet healthy for 2 minutes): no new entries."""
+        return self.feed_status is None or self.feed_status.available
 
     # ---------- sizing ----------
 
@@ -240,6 +251,8 @@ class RiskManager:
             reason = DATABASE_DOWN_REASON
         if reason is None and not self.loop_ok():
             reason = LOOP_STALLED_REASON
+        if reason is None and not self.feed_ok():
+            reason = FEED_DOWN_REASON
         if reason is None and not self.in_entry_window(now):
             reason = (f"outside entry window {s.entry_start_time:%H:%M}-{s.entry_end_time:%H:%M} IST "
                       f"(now {ensure_utc(now).astimezone(IST):%H:%M} IST)")

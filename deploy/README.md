@@ -224,7 +224,8 @@ sudo systemctl stop autotrade-bot              # graceful: final report, no rest
 ```
 
 Restarts: exit code 0 (finished / stopped) and 3 (already running, or another
-computer is active) are never restarted. Exit code 4 (main loop stuck) and other
+computer is active) are never restarted. Exit code 4 (main loop stuck), exit code 5
+(live price feed down for 30 minutes; a clean stop for a fresh start) and other
 errors are restarted after 2 minutes.
 
 ## 11. Updating the code

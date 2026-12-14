@@ -270,8 +270,9 @@ class AlertManager:
     # ------------------------------------------------------------ end of day
 
     def daily_summary(self, track: str, trades: int, winners: int, gross: float, charges: float,
-                      net: float, note: str = "") -> None:
+                      net: float, note: str = "", extra: list[str] | tuple[str, ...] = ()) -> None:
+        """`extra`: more lines, e.g. today's price feed downtime and FEED_DOWN skips."""
         self.send("End-of-day summary", [
             f"Trades: {trades} (winners {winners}, losers {trades - winners})",
             f"Gross: {rupees(gross, True)}", f"Charges: {rupees(charges)}",
-            f"NET: {rupees(net, True)}", note], track)
+            f"NET: {rupees(net, True)}", *extra, note], track)

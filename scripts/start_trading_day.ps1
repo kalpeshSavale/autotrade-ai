@@ -18,8 +18,10 @@
 #      15:30 IST, waits 60 s and starts it again: at most 5 restarts per day,
 #      with a Telegram alert on each restart. No restarts after 15:30 IST.
 #      Exit code 4 = the trader stopped itself because its main loop was stuck
-#      (it is restarted like any error). Exit code 3 = another trader is
-#      already running (not restarted).
+#      (it is restarted like any error). Exit code 5 = the trader stopped itself
+#      cleanly because the live price feed was down for 30 minutes (restarted
+#      like any error; open paper positions are reloaded). Exit code 3 = another
+#      trader is already running (not restarted).
 #   5. Writes what happened to logs\start_trading_day_<date>.log.
 #
 # No passwords, keys or tokens are in this file or in the scheduled task.
@@ -38,6 +40,7 @@ $MaxSetupAttempts = 15
 $SetupRetryWaitSeconds = 120
 $AlreadyRunningExitCode = 3
 $StallExitCode = 4
+$FeedLostExitCode = 5
 $MarketCloseIst = New-TimeSpan -Hours 15 -Minutes 30
 
 $env:PYTHONIOENCODING = 'utf-8'   # so Python can print any character to this window
@@ -176,6 +179,9 @@ while ($true) {
     }
     if ($code -eq $StallExitCode) {
         Write-Log 'The paper trader stopped itself because its main loop was stuck (see logs\stall_*.log).'
+    }
+    if ($code -eq $FeedLostExitCode) {
+        Write-Log 'The paper trader stopped itself because the live price feed was down for 30 minutes; it is restarted for a fresh connection.'
     }
     Write-Log "The paper trader stopped with an ERROR (exit code $code). Details: logs\paper_trader_*.log"
 

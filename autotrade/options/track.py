@@ -66,7 +66,8 @@ from autotrade.options.profiles import EXPERIMENT_NOTE, OPTIONS_C, OptionsProfil
 from autotrade.options.quotes import Quote, parse_message
 from autotrade.options.snapshot import market_snapshot, signal_snapshot
 from autotrade.risk.loss_precheck import worst_case_check
-from autotrade.risk.risk_manager import LOOP_STALLED_REASON, RiskManager
+from autotrade.broker.rest_ltp import REST_SOURCE
+from autotrade.risk.risk_manager import FEED_DOWN_REASON, LOOP_STALLED_REASON, RiskManager
 from autotrade.strategy.ema_vwap_rsi import EmaVwapRsiConfig, EmaVwapRsiStrategy
 from autotrade.timeutils import IST, ensure_utc, ist_today
 
@@ -248,11 +249,31 @@ class OptionsTrack:
             self.spot = q
             self._refresh_strikes(now=ensure_utc(q.timestamp))
         elif q.exchange_type == NSE_FO and q.token in self.options_by_token:
-            self.quotes[q.token] = q
-            pos = self.executor.position
-            if pos is not None and pos.contract.token == q.token:
-                self.executor.mark_price(q.ltp)
-                self._check_exits(q, ensure_utc(q.timestamp))
+            self._on_option_quote(q)
+
+    def _on_option_quote(self, q: Quote) -> None:
+        self.quotes[q.token] = q
+        pos = self.executor.position
+        if pos is not None and pos.contract.token == q.token:
+            self.executor.mark_price(q.ltp)
+            self._check_exits(q, ensure_utc(q.timestamp))
+
+    # ------------------------------------------------------------ REST fallback (feed down)
+
+    def held_key(self) -> tuple[str, str] | None:
+        """(exchange, token) of the held option, for the REST price fallback."""
+        pos = self.executor.position
+        return (pos.contract.exchange, pos.contract.token) if pos is not None else None
+
+    def on_rest_price(self, token: str, price: float, at: datetime) -> None:
+        """REST LTP of the held option while the websocket is down (engine/rest_exits.py):
+        the same exit rules as a live tick (stop-loss, target, time stop, square-off,
+        pending exits). Exits are marked "price source: REST fallback"."""
+        pos = self.executor.position
+        if pos is None or pos.contract.token != token or price <= 0:
+            return
+        self._on_option_quote(Quote(token=token, exchange_type=NSE_FO, ltp=round(price, 2),
+                                    timestamp=ensure_utc(at), rest=True))
 
     def step(self, now: datetime) -> None:
         now = ensure_utc(now)
@@ -354,6 +375,8 @@ class OptionsTrack:
             return "MongoDB is unavailable: new entries are blocked"
         if not self.risk.loop_ok():
             return LOOP_STALLED_REASON
+        if not self.risk.feed_ok():
+            return FEED_DOWN_REASON
         if self.executor.position is not None:
             return f"max 1 open options position (holding {self.executor.position.contract.trading_symbol})"
         if self.pending_exit is not None:
@@ -553,6 +576,8 @@ class OptionsTrack:
         else:
             fill = round(max(planned * (1 - self.settings.options_slippage_pct / 100), 0.05), 2)
             source = f"LTP - {self.settings.options_slippage_pct:g}% slippage"
+        if q.rest:
+            source += f"; price source: {REST_SOURCE}"
         self._close(planned, fill, at, reason, source, q)
 
     def _close(self, planned: float, fill: float, at: datetime, reason: str, source: str,

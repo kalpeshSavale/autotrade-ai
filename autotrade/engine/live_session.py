@@ -21,6 +21,15 @@ with short time limits, NEVER while it downloads history. So a slow or stuck
 main loop (e.g. a history download that hangs) can no longer delay an exit.
 While the main loop is stalled, new entries are blocked (see LoopWatchdog).
 
+PRICE FEED LOSS (14 Dec 2026 fix, engine/feed_health.py): if no live price arrives
+for 60 s, new entries are blocked on every track (FEED_DOWN) until prices have been
+healthy for 2 minutes; open positions are checked with REST prices every 5 s
+(engine/rest_exits.py); a DNS/TCP diagnosis goes into the Telegram alert; after 10
+minutes the feed gets a fresh login + new token + new socket; after 30 minutes run()
+returns FEED_LOST_STOP so the trader exits and its supervisor restarts it (never
+while an options exit is still pending). Reconnects and logins run OUTSIDE the lock,
+so they can never delay an exit check.
+
 Time always comes from a `clock` function, so tests can run a whole trading
 day in a second with a fake clock and a fake feed (single-threaded by default).
 """
@@ -38,6 +47,7 @@ NSE_CM = 1  # websocket exchange segment of NSE cash-market equities
 
 from autotrade.data.candle_aggregator import CandleAggregator, parse_quote
 from autotrade.engine.catch_up import GapFiller
+from autotrade.engine import feed_health as fh
 from autotrade.engine.market_hours import ist_clock, market_close_at, market_open_at
 from autotrade.engine.reporter import EventReporter
 from autotrade.engine.trading_engine import TradingEngine
@@ -48,6 +58,7 @@ from autotrade.timeutils import ensure_utc
 logger = logging.getLogger(__name__)
 
 HEARTBEAT_KEY = "paper_trader_heartbeat"
+FEED_LOST_STOP = "price feed lost for 30 minutes (exiting so the supervisor restarts the trader)"
 
 
 class Feed(Protocol):
@@ -79,6 +90,9 @@ class LiveSession:
         tick_listeners: list[Any] | None = None,
         exit_thread: bool = False,
         sleep: Callable[[float], None] = time.sleep,
+        feed_health: Any = None,
+        feed_alerts: Any = None,
+        rest_exits: Any = None,
     ) -> None:
         self.engine = engine
         self.aggregator = aggregator
@@ -115,6 +129,16 @@ class LiveSession:
         self.exit_thread = exit_thread
         self._sleep = sleep
         self.worker: TickWorker | None = None
+        # Price feed loss handling (all optional; None in older tests).
+        self.feed_health = feed_health  # FeedHealth: entry gate, downtime, escalation
+        self.feed_alerts = feed_alerts  # FeedAlerts: Telegram DOWN/BACK with diagnosis
+        self.rest_exits = rest_exits  # RestExitChecker: REST prices for open positions
+        self.full_restarts = 0
+        self.exit_requested: str | None = None  # set -> run() returns it
+        self._exit_wanted = False  # 30 minutes reached; waits for pending exits
+        self._exit_wait_logged = False
+        self._feed_alerted = False  # the first DOWN alert of this outage was sent
+        self._relogin_due = False  # set under the lock; the main loop does it outside the lock
 
     # ------------------------------------------------------------ main loop
 
@@ -141,6 +165,8 @@ class LiveSession:
                     self._sleep(0.5)
                     now = clock()
                 self.step(now)
+                if self.exit_requested:
+                    return self.exit_requested
         finally:
             if self.worker is not None:
                 self.worker.stop()
@@ -156,6 +182,8 @@ class LiveSession:
         """Clock-based exits that need no new candle: 15:15 square-off fallback (equity),
         time stop / square-off / daily loss / pending exits (options tracks)."""
         now = ensure_utc(now)
+        self._check_feed_health(now)  # also here: an outage is noticed even if the main loop is stuck
+        self._rest_exit_checks(now)  # first, so clock exits below use the newest REST price
         self.engine.on_clock(now)
         for track in self.side_tracks:
             exit_step = getattr(track, "exit_step", None)
@@ -164,6 +192,8 @@ class LiveSession:
 
     def start_feed(self, now: datetime) -> None:
         self.feed.start()
+        if self.feed_health is not None:
+            self.feed_health.start(now)
         self._connected_at = ensure_utc(now)
         self._next_feed_check = self._connected_at + self.wait_min
         self.status = "running"
@@ -179,6 +209,9 @@ class LiveSession:
         if messages:
             self.last_message_at = ensure_utc(now)
             self._wait = self.wait_min
+            if self.feed_health is not None:
+                for action in self.feed_health.on_messages(now):
+                    self._feed_event(action, ensure_utc(now))
         for track in self.side_tracks:
             track.on_messages(messages, now)
         if messages:
@@ -204,12 +237,16 @@ class LiveSession:
             with self.lock:
                 self.engine.on_candle_batch(candles, skip_signals=partial)
         with self.lock:
+            self._check_feed_health(now)
+            if self.worker is None:
+                self._rest_exit_checks(now)  # single-threaded mode (tests)
             self.engine.on_clock(now)
             for track in self.side_tracks:
                 track.step(now)
             for listener in self.tick_listeners:
                 listener.step(now)
-            self._watch_feed(now)
+            reconnect = self._feed_needs_reconnect(now)
+            relogin, self._relogin_due = self._relogin_due, False
             if self._next_heartbeat is None or now >= self._next_heartbeat:
                 self.engine.check_kill_switch(now)
                 self.write_heartbeat(now)
@@ -219,6 +256,11 @@ class LiveSession:
                     watcher(now)
                 except Exception as exc:  # alerts must never stop trading
                     logger.warning("Watcher failed: %s", short_error(exc))
+        # Network work (new socket, fresh login) OUTSIDE the lock: exits never wait for it.
+        if relogin:
+            self._full_restart(now)
+        elif reconnect:
+            self._reconnect_feed()
 
     # ------------------------------------------------------------ heartbeat
 
@@ -244,6 +286,10 @@ class LiveSession:
             value.update(self.db_guard.status_info())
         if self.warmup_retrier is not None:
             value["warmup_pending"] = self.warmup_retrier.pending
+        if self.feed_health is not None:
+            value["feed_status"] = self.feed_health.state  # ok / down / recovering
+            value["entries_allowed_by_feed"] = self.feed_health.available
+            value["feed_downtime_today_s"] = round(self.feed_health.downtime_today(now), 1)
         for track in self.side_tracks:
             value[f"track_{track.name}"] = track.status()
         try:
@@ -256,8 +302,21 @@ class LiveSession:
     # ------------------------------------------------------------ feed watchdog
 
     def _watch_feed(self, now: datetime) -> None:
+        """Check the feed and reconnect it if needed (step() does the two parts separately,
+        so the reconnect happens outside the lock)."""
+        if self._feed_needs_reconnect(now):
+            self._reconnect_feed()
+
+    def _reconnect_feed(self) -> None:
+        try:
+            self.feed.reconnect()
+        except Exception as exc:
+            logger.warning("Reconnect failed: %s", exc)
+
+    def _feed_needs_reconnect(self, now: datetime) -> bool:
+        """True if the feed is dead or silent and a reconnect is due (warning already shown)."""
         if self._next_feed_check is None or now < self._next_feed_check:
-            return
+            return False
         market_open, market_close = market_open_at(now), market_close_at(now)
         in_session = market_open <= now < market_close
         if in_session and self.ticks == 0 and not self._warned_no_ticks \
@@ -275,19 +334,119 @@ class LiveSession:
                 reason = f"no prices for {int((now - last).total_seconds())} seconds"
         if reason is None:
             self._next_feed_check = now + timedelta(seconds=5)
-            return
+            return False
 
         self.reconnects += 1
         self.reporter.warning(f"{ist_clock(now, seconds=True)} {reason} — reconnecting "
                               f"(attempt {self.reconnects}, next check in "
                               f"{int(self._wait.total_seconds())}s)", reconnects=self.reconnects)
-        try:
-            self.feed.reconnect()
-        except Exception as exc:
-            logger.warning("Reconnect failed: %s", exc)
         self._connected_at = now
         self._next_feed_check = now + self._wait
         self._wait = min(self._wait * 2, self.wait_max)
+        return True
+
+    # ------------------------------------------------------------ price feed loss (14 Dec 2026)
+
+    def _rest_exit_checks(self, now: datetime) -> None:
+        if self.rest_exits is None or self.feed_health is None:
+            return
+        try:
+            self.rest_exits.check(now, self.feed_health.outage_open)
+        except Exception as exc:  # a REST problem must never stop the other exit checks
+            logger.warning("REST exit check failed: %s", short_error(exc))
+
+    def _check_feed_health(self, now: datetime) -> None:
+        """Feed health actions (under the lock; main loop AND tick thread). A full feed
+        restart (fresh login + new token + new socket) is only flagged here: the main
+        loop runs it outside the lock."""
+        if self.feed_health is None:
+            return
+        holiday_like = self.ticks == 0 and bool(self.feed.alive)
+        for action in self.feed_health.check(now, bool(self.feed.alive), holiday_like):
+            if action == fh.RELOGIN:
+                self._relogin_due = True
+            else:
+                self._feed_event(action, now)
+        if self._exit_wanted and self.exit_requested is None:
+            pending = self._exits_in_progress()
+            if pending:
+                if not self._exit_wait_logged:
+                    self._exit_wait_logged = True
+                    self.reporter.warning(f"price feed lost for 30 minutes, but an exit is still being "
+                                          f"processed ({', '.join(pending)}); the restart waits for it")
+            else:
+                self._request_exit(now)
+
+    def _feed_event(self, action: str, now: datetime) -> None:
+        health, alerts = self.feed_health, self.feed_alerts
+        if action == fh.LOST:
+            self.reporter.warning(f"{ist_clock(now, seconds=True)} price feed DOWN: no live prices for "
+                                  f"{fh.format_duration(health.outage_seconds(now))}. NEW ENTRIES BLOCKED on "
+                                  f"all tracks (FEED_DOWN); open positions are checked with REST prices.",
+                                  feed_status="down")
+        elif action == fh.DIAGNOSE and alerts is not None:
+            first, self._feed_alerted = not self._feed_alerted, True
+            alerts.down(now, health.outage_since or now, health.outage_seconds(now), first)
+        elif action == fh.BACK:
+            self._exit_wanted, self._exit_wait_logged, self._feed_alerted = False, False, False
+            self.reporter.info(f"{ist_clock(now, seconds=True)} price feed BACK after "
+                               f"{fh.format_duration(health.last_downtime)}; new entries resume after "
+                               f"2 minutes of healthy prices", feed_status="recovering",
+                               downtime_seconds=round(health.last_downtime, 1))
+            if alerts is not None:
+                alerts.back(now, health.last_downtime, health.downtime_today(now))
+        elif action == fh.RESUMED:
+            self.reporter.info(f"{ist_clock(now, seconds=True)} price feed healthy for 2 minutes: "
+                               f"new entries allowed again", feed_status="ok")
+            if alerts is not None:
+                alerts.resumed(now)
+        elif action == fh.EXIT:
+            self._exit_wanted = True
+
+    def _exits_in_progress(self) -> list[str]:
+        """Options tracks with an exit requested but not filled yet (equity exits are
+        done at once). The trader is never stopped for a restart while one is pending."""
+        busy = []
+        for side in self.side_tracks:
+            track = getattr(side, "track", side)
+            if getattr(track, "pending_exit", None) is not None:
+                busy.append(getattr(side, "name", "options"))
+        return busy
+
+    def _request_exit(self, now: datetime) -> None:
+        health = self.feed_health
+        seconds = health.outage_seconds(now) if health is not None else 0.0
+        self.reporter.warning(f"{ist_clock(now, seconds=True)} no live prices for "
+                              f"{fh.format_duration(seconds)}: stopping so the supervisor restarts the "
+                              f"trader (open positions are reloaded from MongoDB)")
+        if health is not None:
+            health.save(now)  # the restarted trader continues this outage (entries stay blocked)
+        if self.feed_alerts is not None:
+            self.feed_alerts.exiting(now, seconds)
+        self.exit_requested = FEED_LOST_STOP
+
+    def _full_restart(self, now: datetime) -> None:
+        """Feed down 10 minutes: fresh login + new feed token + new socket (outside the lock)."""
+        self.full_restarts += 1
+        full_restart = getattr(self.feed, "full_restart", None)
+        error: str | None
+        try:
+            if full_restart is not None:
+                error = full_restart()
+            else:
+                self.feed.reconnect()
+                error = None
+        except Exception as exc:
+            error = short_error(exc)
+        logger.warning("Price feed full restart %d (fresh login + new token + new socket): %s",
+                       self.full_restarts, "login OK" if error is None else f"login failed: {error}")
+        with self.lock:
+            self.reporter.warning(f"{ist_clock(now, seconds=True)} price feed still down: fresh login, new "
+                                  f"feed token and new socket ({'login OK' if error is None else 'login FAILED'})")
+            self._connected_at = ensure_utc(now)
+            self._next_feed_check = ensure_utc(now) + self._wait
+        if self.feed_alerts is not None:
+            self.feed_alerts.relogin(now, error)
 
 
 class TickWorker:

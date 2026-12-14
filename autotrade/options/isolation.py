@@ -61,6 +61,19 @@ class IsolatedTrack:
         if hasattr(self.track, "exit_step"):
             self._run("exit_step", now, now)
 
+    def held_key(self) -> tuple[str, str] | None:
+        """(exchange, token) of the held option (REST fallback), None if none or switched off."""
+        if self.disabled_reason is not None:
+            return None
+        try:
+            return self.track.held_key()
+        except Exception:  # noqa: BLE001 - asking must never raise into the tick thread
+            return None
+
+    def on_rest_price(self, token: str, price: float, at: datetime) -> None:
+        """A REST price of the held option while the websocket is down (errors isolated)."""
+        self._run("on_rest_price", at, token, price, at)
+
     def status(self) -> dict[str, Any]:
         info: dict[str, Any] = {"enabled": self.disabled_reason is None, "errors": self.errors_total}
         if self.disabled_reason:

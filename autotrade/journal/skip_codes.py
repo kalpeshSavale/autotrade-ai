@@ -11,6 +11,7 @@ SKIP_CODES: list[tuple[str, tuple[str, ...]]] = [
     # Pre-entry worst-case check (must come before DAILY_LOSS: its text says "daily loss").
     ("daily_loss_precheck", ("daily loss pre-check",)),
     ("LOOP_STALLED", ("main loop is stalled",)),
+    ("FEED_DOWN", ("price feed is down",)),
     ("KILL_SWITCH", ("kill switch",)),
     ("DAILY_LOSS", ("daily loss", "daily max loss", "options track stopped")),
     ("DB_DOWN", ("mongodb",)),

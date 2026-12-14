@@ -116,10 +116,14 @@ class EventReporter:
         line = (f"{ist_clock(trade.exit_time)}   EXIT     PAPER {trade.symbol} {trade.exit_reason} "
                 f"@ {trade.exit_price:.2f} — gross {rupees(trade.gross_pnl, True)}, "
                 f"charges {rupees(trade.charges)}, net {rupees(trade.net_pnl, True)}")
+        source = trade.details.get("price_source")
+        if source:
+            line += f" (price source: {source})"
         return self.emit("exit", line, symbol=trade.symbol, trade_id=trade.trade_id,
                          reason=trade.exit_reason, price=trade.exit_price,
                          gross_pnl=trade.gross_pnl, charges=trade.charges, net_pnl=trade.net_pnl,
-                         quantity=trade.quantity, at=trade.exit_time)
+                         quantity=trade.quantity, at=trade.exit_time,
+                         **({"price_source": source} if source else {}))
 
     def pnl(self, net_today: float, closed_today: int | None, entries_today: int) -> str:
         closed = ("closed trades: not known while MongoDB is down" if closed_today is None
