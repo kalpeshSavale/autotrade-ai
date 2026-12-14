@@ -96,15 +96,41 @@ def test_bot_unit_is_paper_trader_with_safe_restarts() -> None:
 
 
 def test_timers() -> None:
-    assert "OnCalendar=Mon..Fri *-*-* 08:45:00 Asia/Kolkata" in unit("autotrade-bot.timer")
-    assert "OnCalendar=*-*-* 08:40:00 Asia/Kolkata" in unit("autotrade-healthcheck.timer")
+    assert "OnCalendar=Mon..Fri *-*-* 08:55:00 Asia/Kolkata" in unit("autotrade-bot.timer")
+    assert "OnCalendar=*-*-* 08:50:00 Asia/Kolkata" in unit("autotrade-healthcheck.timer")
     assert "scripts/healthcheck.py --telegram" in unit("autotrade-healthcheck.service")
 
 
-def test_panel_listens_on_tailscale_only() -> None:
+def test_bot_timer_matches_the_laptop_task() -> None:
+    task = (ROOT / "scripts" / "register_daily_task.ps1").read_text(encoding="utf-8")
+    assert "-At '08:55'" in task and "08:55:00" in unit("autotrade-bot.timer")
+
+
+def test_panel_listens_on_127_only_behind_tailscale_serve() -> None:
     text = unit("autotrade-panel.service")
-    assert "scripts/run_control_panel.py --tailscale" in text
+    assert "scripts/run_control_panel.py --tailscale-serve" in text
     assert "0.0.0.0" not in text
+
+
+def test_setup_keeps_chrony_on_ec2() -> None:
+    """EC2 images sync time with chrony: installing systemd-timesyncd would remove it and
+    'timedatectl set-ntp' fails without timesyncd (which aborted the strict script)."""
+    text = script("setup_server.sh")
+    chrony = text.index("chrony.service")
+    assert chrony < text.index("systemd-timesyncd") and chrony < text.index("timedatectl set-ntp true")
+
+
+def test_setup_configures_security_updates_without_market_hours_reboots() -> None:
+    text = script("setup_server.sh")
+    for needed in ("unattended-upgrades", 'Unattended-Upgrade::Automatic-Reboot-Time "20:30"',
+                   "apt-daily-upgrade.timer.d", "OnCalendar=*-*-* 19:30", "Persistent=false",
+                   "needrestart/conf.d", "override_rc", "qr(^autotrade"):
+        assert needed in text, needed
+
+
+def test_update_tests_run_at_low_priority_and_respect_the_0855_start() -> None:
+    text = script("update.sh")
+    assert "nice -n 19 ionice -c 3" in text and "10#$HM -ge 850" in text
 
 
 def script(name: str) -> str:
@@ -151,3 +177,18 @@ def test_readme_covers_the_beginner_steps() -> None:
     for needed in ("ssh ", "scp ", "setup_server.sh", "tailscale up", "Network Access", "SmartAPI",
                    "unregister_daily_task.ps1", "journalctl -u autotrade-bot", "update.sh --to", "static IP"):
         assert needed in text, needed
+
+
+def test_aws_runbook_matches_the_deploy_files() -> None:
+    text = (ROOT / "docs" / "AWS_SETUP.md").read_text(encoding="utf-8")
+    for needed in ("icacls", "/inheritance:r", "ssh autotrade-aws", "scp .env autotrade-aws:",
+                   "setup_server.sh git@github.com:kalpeshSavale/autotrade-ai.git master",
+                   "Deploy keys", "Allow write access", "install -m 600 -o autotrade",
+                   "tailscale serve --bg 8501", "com.amazonaws.ap-south-1.ec2-instance-connect",
+                   "EC2 Instance Connect", "check_setup.py", "ALL CHECKS PASSED", "healthcheck.py --telegram",
+                   "send_alert.py", "Disable-ScheduledTask -TaskName 'AutoTrade AI Paper'",
+                   "Enable-ScheduledTask -TaskName 'AutoTrade AI Paper'", "deploy/update.sh",
+                   "journalctl -u autotrade-bot", "20:30", "08:50", "08:55"):
+        assert needed in text, needed
+    assert "--tailscale-serve" in text and "--tailscale-serve" in unit("autotrade-panel.service")
+    assert "cat /opt/autotrade/.env" not in text  # never print the secrets

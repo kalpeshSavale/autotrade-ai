@@ -185,6 +185,25 @@ def test_launcher_server_mode(monkeypatch) -> None:
     assert code == net.NO_TAILSCALE_EXIT_CODE and started == []
 
 
+def test_launcher_tailscale_serve_mode_is_127_only_with_password(monkeypatch, capsys) -> None:
+    """AWS EC2: 'tailscale serve' publishes 127.0.0.1:8501; no relay on any other address."""
+    code, started, relays = launch(monkeypatch, settings(panel_password=PASSWORD_HASH), TS_IP,
+                                   ["--tailscale-serve"])
+    assert code == 0 and relays == [] and address_of(started[0]) == "127.0.0.1"
+    assert "tailscale serve" in capsys.readouterr().out
+
+
+def test_launcher_tailscale_serve_mode_refuses_without_password(monkeypatch, capsys) -> None:
+    code, started, relays = launch(monkeypatch, settings(), None, ["--tailscale-serve"])
+    assert code == net.NO_PASSWORD_EXIT_CODE and started == [] and relays == []
+    assert "PANEL_PASSWORD is not set" in capsys.readouterr().out
+
+
+def test_launcher_modes_cannot_be_combined(monkeypatch) -> None:
+    with pytest.raises(SystemExit):
+        launch(monkeypatch, settings(panel_password=PASSWORD_HASH), TS_IP, ["--tailscale", "--tailscale-serve"])
+
+
 def test_watcher_adds_tailscale_when_it_comes_up_and_drops_it_when_gone() -> None:
     current = {"ip": None}
     opened, said = [], []

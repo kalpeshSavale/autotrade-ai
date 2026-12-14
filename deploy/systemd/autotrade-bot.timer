@@ -1,9 +1,10 @@
-# Starts the paper trader every weekday at 08:45 IST (before the 09:15 market open).
+# Starts the paper trader every weekday at 08:55 IST (before the 09:15 market open),
+# the same time as the laptop's daily task (scripts/register_daily_task.ps1).
 [Unit]
-Description=Daily start of the AutoTrade AI paper trader (weekdays 08:45 IST)
+Description=Daily start of the AutoTrade AI paper trader (weekdays 08:55 IST)
 
 [Timer]
-OnCalendar=Mon..Fri *-*-* 08:45:00 Asia/Kolkata
+OnCalendar=Mon..Fri *-*-* 08:55:00 Asia/Kolkata
 Persistent=true
 Unit=autotrade-bot.service
 

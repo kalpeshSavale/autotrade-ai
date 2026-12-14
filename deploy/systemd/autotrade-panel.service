@@ -1,7 +1,8 @@
 # AutoTrade AI control panel (web page), PAPER TRADING ONLY.
-# --tailscale: Streamlit on 127.0.0.1 + a relay on this server's Tailscale address (never
-# on all interfaces). Needs PANEL_PASSWORD in .env. If Tailscale is not up yet, or the
-# password is missing, it exits and systemd tries again in 10 s.
+# --tailscale-serve: Streamlit listens on 127.0.0.1 ONLY (no other address, no relay).
+# "tailscale serve --bg 8501" publishes it over HTTPS to your own Tailscale devices
+# (docs/AWS_SETUP.md). Needs PANEL_PASSWORD in .env; without it the panel exits and
+# systemd tries again in 10 s.
 # No NoNewPrivileges here: the panel needs "sudo -n" for the exact commands in
 # deploy/sudoers-autotrade (start/stop/restart/status of autotrade-bot.service only).
 [Unit]
@@ -15,7 +16,7 @@ User=autotrade
 WorkingDirectory=/opt/autotrade
 Environment=PYTHONUNBUFFERED=1
 Environment=PYTHONIOENCODING=utf-8
-ExecStart=/opt/autotrade/.venv/bin/python scripts/run_control_panel.py --tailscale
+ExecStart=/opt/autotrade/.venv/bin/python scripts/run_control_panel.py --tailscale-serve
 Restart=always
 RestartSec=10
 

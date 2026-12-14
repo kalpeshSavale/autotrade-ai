@@ -13,8 +13,13 @@ Where it listens (panel_host in config/settings.json, see autotrade/panel/networ
 It NEVER listens on 0.0.0.0 or a LAN / public address. Reachable via Tailscale =
 PANEL_PASSWORD required; without it the Tailscale address is refused.
 
---tailscale (the server): the Tailscale address is required (and the password); if
-either is missing the panel does NOT start (systemd tries again 10 seconds later).
+--tailscale (older server setup): the Tailscale address is required (and the password);
+if either is missing the panel does NOT start (systemd tries again 10 seconds later).
+
+--tailscale-serve (the AWS EC2 server, docs/AWS_SETUP.md): Streamlit listens on
+127.0.0.1 ONLY and there is no relay; "tailscale serve" publishes it (HTTPS) to your
+own Tailscale devices. Because every Tailscale device can then reach it,
+PANEL_PASSWORD is REQUIRED: without it the panel does NOT start.
 """
 
 import argparse
@@ -47,11 +52,16 @@ def main(argv: list[str] | None = None, popen: Callable[..., Any] = subprocess.P
          relay_factory: Callable[[str, int], Any] = lambda ip, port: TcpRelay(ip, port).start(),
          watch_every: float = 30.0) -> int:
     parser = argparse.ArgumentParser(description="AutoTrade AI control panel (paper trading only)")
-    parser.add_argument("--tailscale", action="store_true",
-                        help="server: the Tailscale address is required (and PANEL_PASSWORD)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--tailscale", action="store_true",
+                      help="server: the Tailscale address is required (and PANEL_PASSWORD)")
+    mode.add_argument("--tailscale-serve", action="store_true",
+                      help="server behind 'tailscale serve': 127.0.0.1 only, PANEL_PASSWORD required")
     args = parser.parse_args([] if argv is None else argv)
     settings = get_settings()  # stops here if EXECUTION_MODE is not "paper"
     port = settings.panel_port
+    if args.tailscale_serve:
+        return serve_locally(settings, port, popen)
     plan = plan_binding(settings.panel_host, password_required(settings), find_tailscale,
                         require_tailscale=args.tailscale)
     if plan.mode == "refused":
@@ -85,6 +95,19 @@ def main(argv: list[str] | None = None, popen: Callable[..., Any] = subprocess.P
             relay.stop()
         if watcher is not None:
             watcher.stop()
+
+
+def serve_locally(settings: Settings, port: int, popen: Callable[..., Any]) -> int:
+    """--tailscale-serve: Streamlit on 127.0.0.1 only; 'tailscale serve' forwards to it."""
+    if not password_required(settings):
+        print("REFUSED: 'tailscale serve' makes the panel reachable from your Tailscale devices, but "
+              "PANEL_PASSWORD is not set in .env. Make one with scripts/hash_panel_password.py. "
+              "The panel is NOT started.")
+        return NO_PASSWORD_EXIT_CODE
+    print("AutoTrade AI control panel (PAPER TRADING ONLY)")
+    print(f"  Listening on http://{LOCALHOST}:{port} only (published by 'tailscale serve'; password on)")
+    process = popen(build_command(settings), cwd=str(PROJECT_ROOT))
+    return int(process.wait() or 0)
 
 
 if __name__ == "__main__":

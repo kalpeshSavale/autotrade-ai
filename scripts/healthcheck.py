@@ -3,7 +3,7 @@
 Linux server:   .venv/bin/python scripts/healthcheck.py
 Windows:        .\\.venv\\Scripts\\python.exe scripts\\healthcheck.py
 Add --telegram to also send the result as a Telegram message ("Server OK" or
-"Server PROBLEM"). The autotrade-healthcheck.timer runs that every day at 08:40 IST.
+"Server PROBLEM"). The autotrade-healthcheck.timer runs that every day at 08:50 IST.
 The control panel (Setup page) shows the same checks.
 
 Angel One is only checked for reachability (a TLS connection): no login and no

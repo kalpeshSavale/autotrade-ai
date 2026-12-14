@@ -14,9 +14,9 @@
 #   4. tests PASS  -> move the live folder to the new commit (git pull = fast-forward),
 #                     install requirements, check the trader starts its imports, reinstall
 #                     the systemd units + sudoers rule, restart the panel.
-#                     The bot: if it is not running, the 08:45 timer starts the new version.
+#                     The bot: if it is not running, the 08:55 timer starts the new version.
 #                     If it is running OUTSIDE market hours it is restarted (graceful stop);
-#                     DURING market hours (09:00-15:30 IST, Mon-Fri) only with --restart-bot.
+#                     DURING trading hours (08:50-15:30 IST, Mon-Fri) only with --restart-bot.
 #   If a step in 4 fails, the live folder goes back to the old commit.
 set -euo pipefail
 
@@ -89,7 +89,8 @@ as_app "$STAGE_VENV/bin/python" -m pip install --quiet -r "$STAGE_SRC/requiremen
     || die "installing the requirements of the new version failed. The old version keeps running."
 
 TEST_LOG="$STAGE_ROOT/pytest_$(date +%Y%m%d_%H%M%S).log"
-if ! (cd "$STAGE_SRC" && as_app "$STAGE_VENV/bin/python" -m pytest -q -p no:cacheprovider) >"$TEST_LOG" 2>&1; then
+# Lowest CPU / disk priority: on a small server (t3.small) the tests must never slow down a running bot.
+if ! (cd "$STAGE_SRC" && as_app nice -n 19 ionice -c 3 "$STAGE_VENV/bin/python" -m pytest -q -p no:cacheprovider) >"$TEST_LOG" 2>&1; then
     tail -n 30 "$TEST_LOG"
     die "tests FAILED for $(git_app log -1 --format=%h "$NEW") (full output: $TEST_LOG). The old version keeps running."
 fi
@@ -133,16 +134,16 @@ say "Restarting services"
 $SYSTEMCTL restart "$PANEL" && echo "Panel restarted."
 if $SYSTEMCTL is-active --quiet "$BOT"; then
     DOW="$(TZ=Asia/Kolkata date +%u)"; HM="$(TZ=Asia/Kolkata date +%H%M)"
-    if [[ $RESTART_BOT -eq 0 && $DOW -le 5 && 10#$HM -ge 900 && 10#$HM -lt 1530 ]]; then
-        warn "the bot is running during market hours; NOT restarted. It uses the new version from its"
-        warn "next start (tomorrow 08:45). To restart it now (graceful; positions reload): add --restart-bot"
+    if [[ $RESTART_BOT -eq 0 && $DOW -le 5 && 10#$HM -ge 850 && 10#$HM -lt 1530 ]]; then
+        warn "the bot is running during trading hours; NOT restarted. It uses the new version from its"
+        warn "next start (next weekday 08:55). To restart it now (graceful; positions reload): add --restart-bot"
     else
         # SIGTERM from systemd = graceful stop (final report); no stop flag here, because
         # a fresh stop flag would also stop the NEW trader right after it starts.
         $SYSTEMCTL restart "$BOT" && echo "Bot restarted (graceful stop, then start)."
     fi
 else
-    echo "Bot is not running; the 08:45 timer starts the new version."
+    echo "Bot is not running; the 08:55 timer starts the new version."
 fi
 say "Updated: $(git_app log -1 --format='%h %s')"
 echo "Previous version was $(git_app log -1 --format=%h "$OLD"). To go back:  sudo bash $APP_DIR/deploy/update.sh --to $(git_app log -1 --format=%h "$OLD")"

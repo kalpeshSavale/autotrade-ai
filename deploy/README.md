@@ -4,6 +4,9 @@ This guide moves the paper trader from your laptop to a small rented server (a
 "VPS") in India, step by step. You type commands in **PowerShell on your Windows
 laptop** and, after logging in with SSH, **on the server**. Each block says where.
 
+**AWS EC2 (Mumbai) server: follow [docs/AWS_SETUP.md](../docs/AWS_SETUP.md)**, a
+copy-paste runbook for exactly that server. This page is the general guide for any VPS.
+
 Nothing here can place real orders: the server runs exactly the same paper-only
 code as your laptop (`EXECUTION_MODE` only accepts `paper`).
 
@@ -12,9 +15,9 @@ What runs on the server:
 | Name | What it does |
 |---|---|
 | `autotrade-bot.service` | the paper trader |
-| `autotrade-bot.timer` | starts the trader every weekday at **08:45 IST**; it stops by itself after 15:30 |
-| `autotrade-panel.service` | the control panel web page, reachable **only through Tailscale** |
-| `autotrade-healthcheck.timer` | every day at **08:40 IST** sends a Telegram "Server OK" (or "Server PROBLEM") |
+| `autotrade-bot.timer` | starts the trader every weekday at **08:55 IST** (same as the laptop task); it stops by itself after 15:30 |
+| `autotrade-panel.service` | the control panel web page on 127.0.0.1, published **only to your Tailscale devices** with `tailscale serve` |
+| `autotrade-healthcheck.timer` | every day at **08:50 IST** sends a Telegram "Server OK" (or "Server PROBLEM") |
 
 Safety nets:
 * **One trader per computer** (`logs/paper_trader.lock`).
@@ -105,10 +108,13 @@ The script then:
 * creates the user `autotrade`, puts the code in `/opt/autotrade`, creates `.venv`
   and installs the requirements, creates `logs/` and `data_cache/`
 * installs the systemd services and timers, and the sudoers rule
+* sets up automatic **security** updates in the evening only (upgrades 19:30-19:50,
+  a needed reboot at 20:30 IST; the trader and panel are never restarted by it)
+* keeps `chrony` for time sync if the server has it (AWS EC2)
 * installs Tailscale and a firewall (SSH open, everything else only via Tailscale)
-* enables the 08:45 bot timer, the 08:40 health-check timer and the panel
+* enables the 08:55 bot timer, the 08:50 health-check timer and the panel
 
-It never starts the trader; the 08:45 timer does that on weekdays.
+It never starts the trader; the 08:55 timer does that on weekdays.
 
 ## 5. Copy `.env` and `settings.json` with scp (never via git or chat)
 
@@ -148,24 +154,31 @@ reachable inside it - not from the internet.
 4. **Phone**: install the Tailscale app (Play Store / App Store), log in with the
    same account.
 
-The panel starts by itself within a few seconds once Tailscale is up.
+Then publish the panel (it listens on 127.0.0.1 only) to your Tailscale devices, once:
+
+```bash
+sudo tailscale serve --bg 8501
+tailscale serve status          # shows https://<server-name>.<tailnet>.ts.net
+```
+
+If it asks you to enable HTTPS certificates, open the link it prints and allow it.
 
 ## 7. Open the control panel
 
 On your laptop or phone (with Tailscale switched on) open:
 
 ```
-http://100.x.y.z:8501
+https://<server-name>.<tailnet>.ts.net
 ```
 
-(use the address from `tailscale ip -4`) and log in with your panel password.
+(the address from `tailscale serve status`) and log in with your panel password.
 
 The panel **requires** `PANEL_PASSWORD` in `.env` whenever it is reachable through
 Tailscale; without it the panel does not start (`journalctl -u autotrade-panel` says
 so). Make the line on your laptop with `scripts\hash_panel_password.py`, put it in
 `.env`, copy `.env` again (step 5), then `sudo systemctl restart autotrade-panel`.
-On the server Streamlit itself listens on 127.0.0.1 only; a small relay listens on
-the Tailscale address (never on the public IP).
+On the server Streamlit listens on 127.0.0.1 only (`--tailscale-serve`); Tailscale
+forwards HTTPS from your own devices to it. Nothing listens on the public IP.
 
 The **Setup** page has two buttons: "Run setup checks" (logs in to Angel One and
 downloads a few candles) and "Run health check" (disk, memory, time sync,
@@ -194,7 +207,7 @@ All lines should say PASS (WARN is OK), and Telegram shows "Server OK".
 ## 9. Switch off the laptop's daily task once the server is live
 
 When the server has traded one full day correctly, stop the laptop from also
-starting at 08:45. **PowerShell on the laptop**, in the project folder:
+starting at 08:55. **PowerShell on the laptop**, in the project folder:
 
 ```powershell
 .\scripts\unregister_daily_task.ps1
@@ -241,8 +254,8 @@ separate staging folder**. Only if every test passes does it switch
 `/opt/autotrade` to the new version and restart the panel. If anything fails it
 says why and **the old version keeps running** untouched.
 
-If the bot is running during market hours (09:00-15:30) it is not restarted: it
-picks up the new version at the next 08:45 start. To restart it now anyway
+If the bot is running during trading hours (08:50-15:30) it is not restarted: it
+picks up the new version at the next 08:55 start. To restart it now anyway
 (open paper positions are reloaded from MongoDB):
 `sudo bash /opt/autotrade/deploy/update.sh --restart-bot`.
 

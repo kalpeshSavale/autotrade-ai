@@ -1,9 +1,9 @@
-# Daily "server OK" Telegram message at 08:40 IST (5 minutes before the bot starts).
+# Daily "server OK" Telegram message at 08:50 IST (5 minutes before the bot starts at 08:55).
 [Unit]
-Description=Daily AutoTrade AI server health check (08:40 IST)
+Description=Daily AutoTrade AI server health check (08:50 IST)
 
 [Timer]
-OnCalendar=*-*-* 08:40:00 Asia/Kolkata
+OnCalendar=*-*-* 08:50:00 Asia/Kolkata
 Persistent=true
 Unit=autotrade-healthcheck.service
 

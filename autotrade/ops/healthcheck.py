@@ -7,7 +7,7 @@ Checks, each giving PASS / WARN / FAIL / SKIP:
   * MongoDB     - the database answers a ping (+ which machine holds the active-host lock)
   * Angel One   - the SmartAPI login server can be reached (a TLS connection only:
                   no login, no data is fetched, nothing is sent)
-  * Services    - systemd state of the bot service, its 08:45 timer and the panel
+  * Services    - systemd state of the bot service, its 08:55 timer and the panel
                   (Linux only; SKIP elsewhere)
 Never raises and never shows secrets (errors go through short_error / redact).
 PAPER ONLY: this module only LOOKS; it never starts, stops or trades anything.
@@ -169,9 +169,9 @@ def check_services(settings: Settings, run: Run = subprocess.run, platform: str 
     timer = unit_state(TIMER_UNIT, run)
     panel = unit_state(PANEL_UNIT, run)
     return [
-        # The bot only runs on market days 08:45-15:30, so "inactive" is normal.
+        # The bot only runs on market days 08:55-15:30, so "inactive" is normal.
         CheckResult(name="Bot service", status="WARN" if bot == "failed" else "PASS", detail=f"{bot_unit}: {bot}"),
-        CheckResult(name="08:45 timer", status="PASS" if timer == "active" else "FAIL",
+        CheckResult(name="08:55 timer", status="PASS" if timer == "active" else "FAIL",
                     detail=f"{TIMER_UNIT}: {timer}" + ("" if timer == "active" else " - the bot will NOT start")),
         CheckResult(name="Panel service", status="PASS" if panel == "active" else "WARN",
                     detail=f"{PANEL_UNIT}: {panel}"),

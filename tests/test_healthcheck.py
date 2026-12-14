@@ -65,14 +65,14 @@ def test_services(settings) -> None:
     run = fake_run({"autotrade-bot.service": "inactive", "autotrade-bot.timer": "active",
                     "autotrade-panel.service": "active"})
     results = {r.name: r for r in hc.check_services(settings, run, "linux")}
-    assert results["Bot service"].status == "PASS"  # inactive before 08:45 is normal
-    assert results["08:45 timer"].status == "PASS"
+    assert results["Bot service"].status == "PASS"  # inactive before 08:55 is normal
+    assert results["08:55 timer"].status == "PASS"
     assert results["Panel service"].status == "PASS"
     assert all(c[:2] == ["systemctl", "is-active"] for c in run.calls)  # only looks, no sudo
     broken = fake_run({"autotrade-bot.service": "failed", "autotrade-bot.timer": "inactive"})
     results = {r.name: r for r in hc.check_services(settings, broken, "linux")}
     assert results["Bot service"].status == "WARN"
-    assert results["08:45 timer"].status == "FAIL" and "will NOT start" in results["08:45 timer"].detail
+    assert results["08:55 timer"].status == "FAIL" and "will NOT start" in results["08:55 timer"].detail
     assert hc.check_services(settings, run, "win32")[0].status == "SKIP"
 
 
@@ -106,7 +106,7 @@ def test_one_crashing_check_never_hides_the_others(settings) -> None:
                                  time=lambda: CheckResult(name="Time sync", status="PASS"),
                                  mongo=lambda: CheckResult(name="MongoDB", status="PASS"),
                                  angel=lambda: CheckResult(name="Angel One", status="PASS"),
-                                 services=lambda: [CheckResult(name="08:45 timer", status="PASS")])
+                                 services=lambda: [CheckResult(name="08:55 timer", status="PASS")])
     assert [r.status for r in results] == ["WARN", "PASS", "PASS", "PASS", "PASS", "PASS"]
     assert hc.healthy(results)
 
