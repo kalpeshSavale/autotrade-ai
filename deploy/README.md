@@ -194,12 +194,13 @@ laptop's entry only as long as you still use the laptop.
 add `SERVER_IP` to the allowed / static IP field, then save. If the app has no
 such field nothing needs to be done.
 
-Then test everything on the **server**:
+Then test everything on the **server**. (`/opt/autotrade` is closed to other users,
+mode 750, so a plain `cd /opt/autotrade` with your own login says "Permission denied".
+The commands below go into the folder as the `autotrade` user instead.)
 
 ```bash
-cd /opt/autotrade
-sudo -u autotrade .venv/bin/python scripts/check_setup.py
-sudo -u autotrade .venv/bin/python scripts/healthcheck.py --telegram
+sudo -u autotrade bash -c 'cd /opt/autotrade && .venv/bin/python scripts/check_setup.py'
+sudo -u autotrade bash -c 'cd /opt/autotrade && .venv/bin/python scripts/healthcheck.py --telegram'
 ```
 
 All lines should say PASS (WARN is OK), and Telegram shows "Server OK".
@@ -265,8 +266,8 @@ picks up the new version at the next 08:55 start. To restart it now anyway
 commit), on the **server**:
 
 ```bash
-cd /opt/autotrade && sudo -u autotrade git log --oneline -10   # pick a commit
-sudo bash /opt/autotrade/deploy/update.sh --to 8785be3         # tested, then switched
+sudo -u autotrade bash -c 'cd /opt/autotrade && git log --oneline -10'    # pick a commit
+sudo bash /opt/autotrade/deploy/update.sh --to 8785be3                    # tested, then switched
 ```
 
 The same rule applies: the older version is tested first and only used if its

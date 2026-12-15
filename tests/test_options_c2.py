@@ -139,8 +139,8 @@ def test_atr_is_point_in_time() -> None:
     frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
     known_at = ist(15, 5, day=PREVIOUS_DAY)  # 19 candles complete; the 15:05 candle is not
     later = frame.copy()
-    later.loc[len(later)] = {"timestamp": pd.Timestamp(ist(15, 10, day=PREVIOUS_DAY)), "open": 24010.0,
-                             "high": 25000.0, "low": 23000.0, "close": 24010.0, "volume": 1}
+    later.loc[len(later)] = {"timestamp": pd.Timestamp(ist(15, 10, day=PREVIOUS_DAY)).tz_convert("UTC"),
+                             "open": 24010.0, "high": 25000.0, "low": 23000.0, "close": 24010.0, "volume": 1}
     value, used = atr_at(later, known_at)
     assert used == 19 and value == pytest.approx(40.0)
     assert atr_at(frame.head(14), ist(23, 0, day=PREVIOUS_DAY)) == (None, 14)  # needs 15 candles

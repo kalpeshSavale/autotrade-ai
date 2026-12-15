@@ -2,6 +2,8 @@
 and no credential may appear in Settings' repr/str."""
 
 import os
+import sys
+from pathlib import Path
 
 import pytest
 
@@ -41,19 +43,39 @@ def test_variables_like_vscode_injects_are_removed(monkeypatch) -> None:
 
 
 def test_the_real_env_file_cannot_be_opened_during_tests() -> None:
+    # Works with a real .env (laptop) and without one (the server's staging folder):
+    # the guard refuses the open itself, before Windows/Linux looks for the file.
+    # (Not through Settings here: it never opens a file that does not exist.)
+    assert REAL_ENV_FILE == Path(__file__).resolve().parent.parent / ".env"
     reads = len(REAL_ENV_GUARD.reads)
     with pytest.raises(RealEnvFileRead):
-        Settings(_env_file=REAL_ENV_FILE)
+        open(REAL_ENV_FILE, "rb").close()  # never reads the content, even if the guard were broken
     assert len(REAL_ENV_GUARD.reads) == reads + 1
     del REAL_ENV_GUARD.reads[reads:]  # this read was on purpose (and refused): don't fail this test
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["env-exists", "env-missing"])
+def test_guard_blocks_a_project_env_file_whether_or_not_it_exists(tmp_path, monkeypatch, exists) -> None:
+    env = tmp_path / ".env"  # tmp_path plays the project root
+    if exists:
+        env.write_text("CAPITAL=20000\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    guard = EnvFileGuard(env)
+    sys.addaudithook(guard.audit)
+    try:
+        for path in (env, ".env"):  # full path and relative path
+            with pytest.raises(RealEnvFileRead):  # not FileNotFoundError
+                open(path, encoding="utf-8").close()
+        assert len(guard.reads) == 2
+    finally:
+        guard.active = False  # audit hooks can't be removed; switch it off
+    assert env.exists() is exists
 
 
 def test_env_file_guard_detects_reads(tmp_path) -> None:
     secret_file = tmp_path / ".env"
     secret_file.write_text("CAPITAL=20000\n", encoding="utf-8")
     guard = EnvFileGuard(secret_file)
-    import sys
-
     sys.addaudithook(guard.audit)
     try:
         with pytest.raises(RealEnvFileRead):
