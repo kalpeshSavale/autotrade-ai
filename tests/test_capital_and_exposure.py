@@ -135,7 +135,7 @@ def test_exposure_cap_after_restart_with_oversized_positions(small_settings, db)
     executor = PaperExecutor(small_settings, Repositories.from_db(db))
     executor.restore_position(OpenPaperPosition(
         symbol="BIG", direction="LONG", quantity=60, entry_order_id="x", signal_id=None,
-        entry_time=ist(9, 45), entry_price=300.0, stop_loss=290, target=310, last_price=300,
+        entry_time=ist(9, 45), entry_price=300.0, stop_loss=299, target=310, last_price=300,
         entry_charges=ChargeBreakdown()))  # Rs 18,000 in one position
     executor.submit_signal(_signal("SBIN", 0))
     executor.on_tick("SBIN", 100.0, ist(10, 5))

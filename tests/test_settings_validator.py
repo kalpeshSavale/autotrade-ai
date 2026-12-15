@@ -19,10 +19,10 @@ from autotrade.setup_check import WORST_CASE_CHECK, check_worst_case
 from scripts.run_paper_trader import apply_settings_check
 from tests.conftest import FAKE_SECRETS
 
-# The safe defaults set on 13 Dec 2026.
+# The safe defaults set on 13 Dec 2026 (slippage corrected from 0.5 to 0.05 on 15 Dec).
 SAFE = {
     "paper_capital": 20000, "risk_per_trade_pct": 1.0, "stop_loss_pct": 0.6, "max_open_positions": 3,
-    "daily_loss_limit_pct": 2.0, "paper_slippage_pct": 0.5,
+    "daily_loss_limit_pct": 2.0, "paper_slippage_pct": 0.05,
     "options_track_enabled": True, "options_sl_rupees": 250, "options_sl_slippage_buffer_pct": 20,
     "options_daily_max_loss": 500,
     "options_c2_enabled": True, "options_c2_max_loss_rupees": 1500, "options_c2_daily_max_loss": 2000,

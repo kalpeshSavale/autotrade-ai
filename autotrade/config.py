@@ -189,7 +189,9 @@ class Settings(BaseSettings):
     daily_loss_limit_pct: float = Field(default=2.0, gt=0, le=100)
 
     # --- Paper fills ---
-    # Every simulated fill is moved against us by this much (0.05 = 0.05%).
+    # Every simulated EQUITY fill (entry and exit) is moved against us by this much.
+    # 0.05 = 0.05%, realistic for NIFTY 50 stocks. config/settings.json wins over
+    # this default: from 10 to 15 Dec 2026 it said 0.5, so a 0.6% stop really cost ~1.1%.
     paper_slippage_pct: float = Field(default=0.05, ge=0, lt=5)
 
     # --- Angel One intraday equity charges ---

@@ -313,23 +313,23 @@ Do this **on a weekday after 15:30 or at the weekend**: `check_setup.py` logs in
 Angel One (not something to do in the middle of a trading day while the laptop
 trades), and the dry run below must not meet an open market.
 
-**SERVER:**
+**SERVER.** (`/opt/autotrade` is closed to other users, mode 750, so a plain
+`cd /opt/autotrade` as `ubuntu` says "Permission denied". The commands below go into
+the folder as the `autotrade` user instead.)
 
 ```bash
-cd /opt/autotrade
-
 # 1. Setup checks: .env keys, MongoDB Atlas, Angel One login, a few candles
-sudo -u autotrade .venv/bin/python scripts/check_setup.py
+sudo -u autotrade bash -c 'cd /opt/autotrade && .venv/bin/python scripts/check_setup.py'
 ```
 
 The last line must say **`ALL CHECKS PASSED`** (WARN lines are OK).
 
 ```bash
 # 2. Health check (disk, memory, time sync, MongoDB, Angel One reachable, services)
-sudo -u autotrade .venv/bin/python scripts/healthcheck.py --telegram
+sudo -u autotrade bash -c 'cd /opt/autotrade && .venv/bin/python scripts/healthcheck.py --telegram'
 
 # 3. Telegram test message
-sudo -u autotrade .venv/bin/python scripts/send_alert.py "Test from the AWS server"
+sudo -u autotrade bash -c 'cd /opt/autotrade && .venv/bin/python scripts/send_alert.py "Test from the AWS server"'
 ```
 
 Telegram shows your test message, and the health check. While the bot timer is off
@@ -442,7 +442,7 @@ The bot itself:
 Go back to an older version (tested first, the same way):
 
 ```bash
-cd /opt/autotrade && sudo -u autotrade git log --oneline -10    # pick a commit
+sudo -u autotrade bash -c 'cd /opt/autotrade && git log --oneline -10'    # pick a commit
 sudo bash /opt/autotrade/deploy/update.sh --to <commit>
 ```
 

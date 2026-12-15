@@ -192,3 +192,14 @@ def test_aws_runbook_matches_the_deploy_files() -> None:
         assert needed in text, needed
     assert "--tailscale-serve" in text and "--tailscale-serve" in unit("autotrade-panel.service")
     assert "cat /opt/autotrade/.env" not in text  # never print the secrets
+
+
+def test_aws_runbook_never_changes_into_the_closed_folder_as_ubuntu() -> None:
+    """/opt/autotrade is mode 750: only the autotrade user (or root) can cd into it."""
+    text = (ROOT / "docs" / "AWS_SETUP.md").read_text(encoding="utf-8")
+    blocks = "\n".join(text.split("```")[1::2])
+    for line in blocks.splitlines():
+        if "cd /opt/autotrade" in line:
+            assert line.startswith("sudo -u autotrade bash -c 'cd /opt/autotrade && "), line
+        assert not line.startswith("sudo -u autotrade .venv"), line  # relative path: needs the cd
+    assert blocks.count("sudo -u autotrade bash -c 'cd /opt/autotrade && ") == 4

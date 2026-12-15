@@ -86,6 +86,14 @@ class EventReporter:
 
     # ------------------------------------------------------------ events
 
+    def near_misses(self, end: datetime, texts: list[str], prefix: str = "") -> str | None:
+        """One line per batch: candles where all entry conditions but ONE were true.
+        For later analysis only (audit_log "<prefix>.near_miss"); no trading effect."""
+        if not texts:
+            return None
+        return self.emit("near_miss", f"{prefix}{ist_clock(end)}   NEAR MISS {'; '.join(texts)}",
+                         candle_end=end, near_misses=texts)
+
     def info(self, text: str, **details: Any) -> str:
         return self.emit("info", text, **details)
 

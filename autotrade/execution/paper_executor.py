@@ -150,6 +150,15 @@ class PaperExecutor:
             open_exposure=sum(p.quantity * p.entry_price for p in self._open.values()),
         )
 
+    def open_risk(self) -> float:
+        """Rupees lost if EVERY open position went to its stop-loss now: entry-to-stop loss
+        + round-trip charges + exit slippage (risk/loss_precheck.py)."""
+        return round(sum(
+            worst_case_check(p.direction, p.entry_price, p.stop_loss, p.quantity, 0.0,
+                             self.risk.daily_loss_limit(), self.rates,
+                             self.settings.paper_slippage_pct).worst_case
+            for p in self._open.values()), 2)
+
     def on_candle(self, candle: Candle) -> list[PaperTrade]:
         """Candle (backtest) mode. Feed candles in time order. Returns trades closed."""
         start = candle.timestamp
@@ -317,10 +326,12 @@ class PaperExecutor:
             self._notify("skipped", signal=signal, reason=decision.reason, at=now)
             return
         size = decision.size
-        # Worst case: would hitting this trade's stop take today past the daily loss limit?
+        # Worst case: if this trade AND all open positions hit their stops, would today
+        # go past the daily loss limit?
         check = worst_case_check(direction, fill, size.stop_loss, size.quantity,
                                  self.realised_pnl_today, self.risk.daily_loss_limit(), self.rates,
-                                 self.settings.paper_slippage_pct)
+                                 self.settings.paper_slippage_pct,
+                                 open_risk=self.open_risk(), open_positions=len(self._open))
         if check.blocked:
             logger.info("Skipping %s %s: %s", direction, signal.symbol, check.reason())
             self._notify("skipped", signal=signal, reason=check.reason(), at=now)

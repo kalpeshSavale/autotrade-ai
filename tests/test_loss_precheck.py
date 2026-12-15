@@ -171,6 +171,111 @@ def test_equity_entry_allowed_when_the_worst_case_fits(repos) -> None:
     assert "SBIN" in ex.open_positions
 
 
+# ---------------------------------------------------------------- open positions count too (15 Dec 2026)
+
+DEC_15 = (2026, 12, 15)
+STOCKS = ("SBIN", "INFY", "TCS", "ITC", "LT", "BEL")
+
+
+def dec_15_executor(repos, **overrides):
+    """The server's settings on 15 Dec: Rs 20,000 capital, 2% limit = Rs 400, 0.5% slippage."""
+    return make_executor(repos, **{"paper_capital": 20_000, "paper_slippage_pct": 0.5, **overrides})
+
+
+def enter(ex, symbol: str, minute: int, price: float = 100.0, hour: int = 10) -> bool:
+    ex.submit_signal(signal(symbol, hour, minute, day=DEC_15))
+    ex.on_candle(candle(symbol, hour, minute + 5, price, price, price, price, day=DEC_15))
+    return symbol in ex.open_positions
+
+
+def stop_out(ex, symbol: str, hour: int, minute: int) -> None:
+    """The next candle just touches the stop-loss."""
+    stop = ex.open_positions[symbol].stop_loss
+    ex.on_candle(candle(symbol, hour, minute, 100, 100, stop, stop, day=DEC_15))
+
+
+def test_open_positions_add_to_the_possible_loss() -> None:
+    free = ChargeRates(**{name: 0.0 for name in ChargeRates.model_fields})
+    alone = worst_case_check("LONG", 100, 99, 80, -100, 400, free, 0)
+    assert alone.loss_if_stopped == 180 and not alone.blocked
+    fits = worst_case_check("LONG", 100, 99, 80, -100, 400, free, 0, open_risk=220, open_positions=3)
+    assert fits.loss_if_stopped == 400 and not fits.blocked  # exactly the limit is allowed
+    over = worst_case_check("LONG", 100, 99, 80, -100, 400, free, 0, open_risk=220.01, open_positions=3)
+    assert over.blocked
+    assert "worst case of 3 open position(s) Rs 220.01" in over.reason()
+    assert skip_code(over.reason()) == "daily_loss_precheck"
+
+
+def test_15_dec_third_open_position_is_skipped(repos) -> None:
+    """Two trades already lost; with two more open, a third open position could break Rs 400."""
+    ex, skipped = dec_15_executor(repos), []
+    ex.listener = lambda kind, data: skipped.append(data["reason"]) if kind == "skipped" else None
+    for i, symbol in enumerate(STOCKS[:2]):
+        assert enter(ex, symbol, 5 * i)
+        stop_out(ex, symbol, 10, 10 + 5 * i)
+    assert -190 < ex.realised_pnl_today < -170  # about Rs -90 each
+
+    assert enter(ex, STOCKS[2], 0, hour=11)
+    one = ex.open_risk()
+    assert enter(ex, STOCKS[3], 5, hour=11)
+    assert -ex.realised_pnl_today + one < 400  # checked alone (the old rule) the third one looks fine ...
+    assert not enter(ex, STOCKS[4], 10, hour=11)  # ... but not together with the two open ones
+    [reason] = skipped
+    assert "2 open position(s)" in reason and skip_code(reason) == "daily_loss_precheck"
+
+    stop_out(ex, STOCKS[2], 11, 30)
+    stop_out(ex, STOCKS[3], 11, 35)
+    assert -400 <= ex.realised_pnl_today < -340  # every stop hit: still inside the limit (15 Dec: -502.11)
+
+
+def test_three_open_positions_block_a_fourth_that_no_longer_fits(repos) -> None:
+    ex, reasons = dec_15_executor(repos, max_open_positions=4, daily_loss_limit_pct=1.2), []  # Rs 240
+    ex.listener = lambda kind, data: reasons.append(data["reason"]) if kind == "skipped" else None
+    for i, symbol in enumerate(STOCKS[:3]):
+        assert enter(ex, symbol, 5 * i)
+    assert ex.realised_pnl_today == 0 and 180 < ex.open_risk() < 240
+    assert not enter(ex, STOCKS[3], 15)
+    assert "3 open position(s)" in reasons[0] and skip_code(reasons[0]) == "daily_loss_precheck"
+    for i, symbol in enumerate(STOCKS[:3]):  # all three stops hit: still inside the limit
+        stop_out(ex, symbol, 10, 30 + 5 * i)
+    assert ex.realised_pnl_today >= -240
+
+
+def test_open_risk_is_what_the_position_really_loses_at_its_stop(repos) -> None:
+    ex = dec_15_executor(repos)
+    enter(ex, "SBIN", 0)
+    expected = ex.open_risk()
+    stop_out(ex, "SBIN", 10, 30)
+    assert ex.realised_pnl_today == pytest.approx(-expected, abs=0.5)
+    assert ex.open_risk() == 0
+
+
+def test_open_risk_counts_positions_reloaded_after_a_restart(repos) -> None:
+    ex = dec_15_executor(repos)
+    enter(ex, "SBIN", 0)
+    again = dec_15_executor(repos)
+    again.restore_position(ex.open_positions["SBIN"])
+    assert again.open_risk() == ex.open_risk() > 0
+
+
+def test_oversized_reloaded_position_alone_blocks_new_entries(repos) -> None:
+    """60 shares with a Rs 10 stop risk Rs 600: more than the Rs 400 limit on their own."""
+    ex = dec_15_executor(repos)
+    enter(ex, "SBIN", 0)
+    big = ex.open_positions["SBIN"].model_copy(update={"symbol": "BIG", "quantity": 60, "stop_loss": 90.0})
+    again = dec_15_executor(repos)
+    again.restore_position(big)
+    assert again.open_risk() > 600 and not enter(again, "TCS", 5)
+
+
+def test_options_risk_is_separate_per_track(repos) -> None:
+    """Equity positions never use up an options track's limit (each track has its own)."""
+    enter(dec_15_executor(repos), "SBIN", 0)
+    rig = OptRig(repos, day=DEC_10)
+    signal_and_tick(rig)
+    assert rig.track.executor.position is not None
+
+
 def test_skip_code_comes_before_the_plain_daily_loss_code() -> None:
     assert skip_code("daily loss pre-check: realised today ...") == "daily_loss_precheck"
     assert skip_code("daily loss limit of Rs 2,000.00 reached") == "DAILY_LOSS"

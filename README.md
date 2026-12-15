@@ -65,6 +65,8 @@ autotrade_ai/
 │   ├── run_paper_trader.py    LIVE PAPER trader for the market day (no real orders)
 │   ├── daily_report.py        Print a day's paper trades and total P&L after charges
 │   ├── replay_unsaved_writes.py  Save records left in logs\unsaved_db_writes_*.jsonl
+│   ├── signal_diagnostics.py  Why (no) signals: failed conditions and near misses, from stored candles
+│   ├── slippage_report.py     Past equity trades re-priced with a realistic slippage (report only)
 │   └── api_usage_report.py    Angel One API calls per endpoint and caller, from a log
 ├── config/                    Non-secret configuration files
 │   └── nifty50.csv            Current NIFTY 50 symbols

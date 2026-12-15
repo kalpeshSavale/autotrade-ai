@@ -49,8 +49,8 @@ LABELS: dict[str, tuple[str, str]] = {
     "entry_start_time": ("Entries from (IST)", "No new entries before this time."),
     "entry_end_time": ("Entries until (IST)", "No new entries after this time. Must be before square-off."),
     "square_off_time": ("Square-off (IST)", "Every open equity position is closed at this time."),
-    "daily_loss_limit_pct": ("Daily loss limit (% of capital)", "After this loss in one day the kill switch stops new equity entries."),
-    "paper_slippage_pct": ("Paper slippage (%)", "Each simulated fill is this much worse than the market price."),
+    "daily_loss_limit_pct": ("Daily loss limit (% of capital)", "After this loss in one day the kill switch stops new equity entries. An entry is also skipped if it and all open positions hitting their stops could pass this limit."),
+    "paper_slippage_pct": ("Paper slippage (%)", "Equity track: each simulated fill (entry AND exit) is this much worse than the market price. 0.05 = realistic for NIFTY 50 stocks; 0.5 would cost about 1% per trade."),
     # options_c
     "options_track_enabled": ("Options track C on", "Turn the NIFTY options paper track (with stop-loss) on or off."),
     "options_capital": ("Capital (Rs)", "Pretend money for options track C (separate from equity)."),

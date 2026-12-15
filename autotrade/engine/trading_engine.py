@@ -47,6 +47,7 @@ from autotrade.execution.paper_executor import PaperExecutor
 from autotrade.journal.recorder import TradeJournal
 from autotrade.risk.risk_manager import FEED_DOWN_REASON
 from autotrade.strategy.base import Strategy
+from autotrade.strategy.near_miss import in_window, near_miss_texts
 from autotrade.timeutils import ensure_utc, ist_today
 
 logger = logging.getLogger(__name__)
@@ -216,6 +217,8 @@ class TradingEngine:
         self.reporter.begin_batch()
         signals = []
         diagnostics = BatchDiagnostics()
+        near_misses: list[str] = []  # log only, see strategy/near_miss.py
+        window_ok = in_window(end, self.settings.entry_start_time, self.settings.entry_end_time)
         try:
             self.repos.candles.upsert_many(candles)
             self._append(candles)
@@ -242,6 +245,7 @@ class TradingEngine:
                     signal, flags = self.strategy.evaluate_latest(
                         candle.symbol, self._history[candle.symbol], now=end)
                     diagnostics.add(flags)
+                    near_misses += near_miss_texts(candle.symbol, flags, window_ok)
                     if signal is not None:
                         signals.append(self.journal.stamp(signal, EQUITY_TRACK))
 
@@ -268,6 +272,7 @@ class TradingEngine:
                                     open_positions=sorted(ex.open_positions),
                                     conditions=diagnostics.as_dict())
             self.journal.batch(EQUITY_TRACK, end, len(candles), diagnostics, len(signals))
+            self.reporter.near_misses(end, near_misses)
         return len(signals)
 
     def _status_suffix(self, count: int) -> str:

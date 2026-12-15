@@ -69,6 +69,7 @@ from autotrade.risk.loss_precheck import worst_case_check
 from autotrade.broker.rest_ltp import REST_SOURCE
 from autotrade.risk.risk_manager import FEED_DOWN_REASON, LOOP_STALLED_REASON, RiskManager
 from autotrade.strategy.ema_vwap_rsi import EmaVwapRsiConfig, EmaVwapRsiStrategy
+from autotrade.strategy.near_miss import in_window, near_miss_texts
 from autotrade.timeutils import IST, ensure_utc, ist_today
 
 logger = logging.getLogger(__name__)
@@ -337,6 +338,8 @@ class OptionsTrack:
                     (pos.contract.option_type == "PE" and flags.get("cross")):
                 self._request_exit("OPPOSITE_CROSS", end)
         self._on_closed_candle(candle, end)
+        window_ok = in_window(end, self.settings.options_entry_start_time, self.settings.options_entry_end_time)
+        self.reporter.near_misses(end, near_miss_texts(self.future_symbol, flags, window_ok), f"{self.tag} ")
 
         if signal is None:
             return
