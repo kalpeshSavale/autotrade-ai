@@ -57,6 +57,7 @@ class OptionsUniverse(BaseModel):
     options: list[OptionContract]  # all strikes, CE and PE, of that expiry
     lot_size: int
     strike_step: float
+    expiry_day: bool = False  # is the trading day itself an options expiry day?
 
     @property
     def strikes(self) -> list[float]:
@@ -103,9 +104,10 @@ def trading_days_after(today: date, until: date, holidays: Iterable[date] = ()) 
     return count
 
 
-def choose_option_expiry(expiries: Iterable[date], today: date) -> date:
-    """Nearest expiry from today; on the expiry day itself, the NEXT one."""
-    future = sorted(e for e in set(expiries) if e > today)
+def choose_option_expiry(expiries: Iterable[date], today: date, same_day: bool = False) -> date:
+    """Nearest expiry from today; on the expiry day itself, the NEXT one
+    (`same_day=True`, only for options_c4's "same" mode: the one that expires today)."""
+    future = sorted(e for e in set(expiries) if e > today or (same_day and e == today))
     if not future:
         raise OptionsSetupError("No option expiry after today in the scrip master")
     return future[0]
@@ -129,7 +131,8 @@ def _num(value: Any, default: float = 0.0) -> float:
 
 
 def build_universe(rows: list[dict[str, Any]], today: date, underlying: str = "NIFTY",
-                   roll_days: int = 2, holidays: Iterable[date] = ()) -> OptionsUniverse:
+                   roll_days: int = 2, holidays: Iterable[date] = (), same_day_expiry: bool = False
+                   ) -> OptionsUniverse:
     name = underlying.upper()
     index_rows = [r for r in rows if r.get("exch_seg") == "NSE" and str(r.get("name", "")).upper() == name
                   and str(r.get("instrumenttype", "")).upper() == "AMXIDX"]
@@ -163,7 +166,8 @@ def build_universe(rows: list[dict[str, Any]], today: date, underlying: str = "N
     if not futures:
         raise OptionsSetupError(f"No {name} futures (FUTIDX) in the scrip master")
     future = choose_future(futures, today, roll_days, holidays)
-    expiry = choose_option_expiry((o.expiry for o in options if o.expiry), today)  # type: ignore[misc]
+    expiries = {o.expiry for o in options if o.expiry}
+    expiry = choose_option_expiry(expiries, today, same_day_expiry)
     chosen = [o for o in options if o.expiry == expiry]
     lots = {o.lot_size for o in chosen}
     if len(lots) != 1:
@@ -173,4 +177,4 @@ def build_universe(rows: list[dict[str, Any]], today: date, underlying: str = "N
         raise OptionsSetupError(f"Too few strikes for {name} {expiry}")
     step = min(b - a for a, b in zip(strikes, strikes[1:]))
     return OptionsUniverse(index=index, future=future, expiry=expiry, options=chosen,
-                           lot_size=lots.pop(), strike_step=step)
+                           lot_size=lots.pop(), strike_step=step, expiry_day=today in expiries)

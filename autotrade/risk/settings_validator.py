@@ -14,6 +14,7 @@ of a single trade is worked out from the SETTINGS alone (before any trade):
 * options_c2: 1 lot; its stop can never cost more than OPTIONS_C2_MAX_LOSS_RUPEES
   (the premium cap); buffer = OPTIONS_C2_SL_SLIPPAGE_BUFFER_PCT; daily limit =
   OPTIONS_C2_DAILY_MAX_LOSS.
+* options_c4: the same as options_c2, with its own OPTIONS_C4_... numbers.
 * options_c3 is EXEMPT: the owner-approved experiment has no stop-loss and no
   daily limit by design.
 
@@ -41,6 +42,7 @@ from autotrade.execution.costs import ChargeRates
 from autotrade.risk.loss_precheck import worst_case_check
 
 EQUITY_TRACK, OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK = "equity_a", "options_c", "options_c2", "options_c3"
+OPTIONS_C4_TRACK = "options_c4"
 REFERENCE_PREMIUM = 300.0  # rupees per unit: higher premium = higher charges (safe side)
 REFERENCE_LOT_SIZE = 75  # NIFTY units per lot (65 in Dec 2026; 75 is the larger, safer value)
 REFERENCE_SHARE_PRICE = 100.0  # equity charges depend on order value, not on the share price
@@ -122,15 +124,21 @@ def options_c_risk(settings: Settings) -> TrackRisk:
                          options_charge_rates(s))
 
 
-def options_c2_risk(settings: Settings) -> TrackRisk:
+def _auto_stop_risk(track: str, settings: Settings) -> TrackRisk:
+    """options_c2 / options_c4: one lot can never lose more than the premium cap (+ buffer + charges)."""
     from autotrade.options.executor import options_charge_rates
-    s = settings
-    return _options_risk(OPTIONS_C2_TRACK, s, s.options_c2_max_loss_rupees, s.options_c2_sl_slippage_buffer_pct,
-                         s.options_c2_daily_max_loss, "options_c2_daily_max_loss",
-                         {"options_c2_max_loss_rupees": s.options_c2_max_loss_rupees,
-                          "options_c2_sl_slippage_buffer_pct": s.options_c2_sl_slippage_buffer_pct,
-                          "options_c2_daily_max_loss": s.options_c2_daily_max_loss},
-                         options_charge_rates(s))
+    names = [f"{track}_max_loss_rupees", f"{track}_sl_slippage_buffer_pct", f"{track}_daily_max_loss"]
+    cap, buffer_pct, daily_limit = (getattr(settings, name) for name in names)
+    return _options_risk(track, settings, cap, buffer_pct, daily_limit, names[2],
+                         dict(zip(names, (cap, buffer_pct, daily_limit))), options_charge_rates(settings))
+
+
+def options_c2_risk(settings: Settings) -> TrackRisk:
+    return _auto_stop_risk(OPTIONS_C2_TRACK, settings)
+
+
+def options_c4_risk(settings: Settings) -> TrackRisk:
+    return _auto_stop_risk(OPTIONS_C4_TRACK, settings)
 
 
 def track_risks(settings: Settings, include_disabled: bool = False) -> list[TrackRisk]:
@@ -141,6 +149,8 @@ def track_risks(settings: Settings, include_disabled: bool = False) -> list[Trac
         risks.append(options_c_risk(settings))
     if include_disabled or settings.options_c2_enabled:
         risks.append(options_c2_risk(settings))
+    if include_disabled or settings.options_c4_enabled:
+        risks.append(options_c4_risk(settings))
     return risks
 
 

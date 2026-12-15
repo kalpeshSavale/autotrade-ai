@@ -10,7 +10,8 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from autotrade.db.models import EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, PaperTrade, Position
+from autotrade.db.models import (EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK, OPTIONS_TRACK,
+                                 PaperTrade, Position)
 from autotrade.db.repositories import Repositories
 from autotrade.engine.feed_health import format_duration, read_feed_downtime
 from autotrade.engine.market_hours import ist_clock, ist_datetime
@@ -18,10 +19,12 @@ from autotrade.engine.market_hours import ist_clock, ist_datetime
 
 TRACK_TITLES = {EQUITY_TRACK: "EQUITY (Track A)", OPTIONS_TRACK: "NIFTY OPTIONS (Track C)",
                 OPTIONS_C3_TRACK: "NIFTY OPTIONS C3 (EXPERIMENT: no stop-loss, no daily limit, paper only)",
-                OPTIONS_C2_TRACK: "NIFTY OPTIONS C2 (automatic ATR stop + trailing target, paper only)"}
+                OPTIONS_C2_TRACK: "NIFTY OPTIONS C2 (automatic ATR stop + trailing target, paper only)",
+                OPTIONS_C4_TRACK: "NIFTY OPTIONS C4 (trend continuation, stop and trailing like C2, paper only)"}
 # Console-line events are saved as "<prefix>.skipped" in audit_log.
 SKIPPED_EVENT = {EQUITY_TRACK: "engine.skipped", OPTIONS_TRACK: "options.skipped",
-                 OPTIONS_C3_TRACK: "options_c3.skipped", OPTIONS_C2_TRACK: "options_c2.skipped"}
+                 OPTIONS_C3_TRACK: "options_c3.skipped", OPTIONS_C2_TRACK: "options_c2.skipped",
+                 OPTIONS_C4_TRACK: "options_c4.skipped"}
 
 
 class DailyReport(BaseModel):
@@ -87,8 +90,8 @@ def format_all_tracks(repos: Repositories, day: date, include_options: bool = Tr
     """One report per track, each with its own totals (capital is separate)."""
     tracks = [EQUITY_TRACK] + ([OPTIONS_TRACK] if include_options else [])
     reports = [build_daily_report(repos, day, t) for t in tracks]
-    if include_options:  # options_c2 and the options_c3 experiment only when they did something that day
-        for track in (OPTIONS_C2_TRACK, OPTIONS_C3_TRACK):
+    if include_options:  # options_c2, options_c3 and options_c4 only when they did something that day
+        for track in (OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK):
             extra = build_daily_report(repos, day, track)
             if extra.trades or extra.entries or extra.still_open:
                 reports.append(extra)

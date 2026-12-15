@@ -305,6 +305,7 @@ def test_no_warning_with_30_or_more_trades_and_old_trades_still_count(repos) -> 
 def test_empty_period() -> None:
     from types import SimpleNamespace
 
-    empty = SimpleNamespace(paper_trades=SimpleNamespace(find_between=lambda *a, **k: []))
+    nothing = SimpleNamespace(find_between=lambda *a, **k: [])
+    empty = SimpleNamespace(paper_trades=nothing, runs=nothing)
     text = format_options_report(build_options_report(empty, DAY, DAY))
     assert "No closed options trades in this period." in text and "WARNING: only 0" in text

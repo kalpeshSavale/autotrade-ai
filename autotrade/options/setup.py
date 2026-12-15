@@ -2,8 +2,8 @@
 
 Everything here runs inside a try/except in the runner: if the options track
 can't start (scrip master problem, no futures history, ...), a warning is
-printed and the EQUITY track starts as normal. options_c, options_c2 and the
-options_c3 EXPERIMENT are built by separate calls with separate try/excepts, so
+printed and the EQUITY track starts as normal. options_c, options_c2, options_c4 and
+the options_c3 EXPERIMENT are built by separate calls with separate try/excepts, so
 one of them failing never stops the others.
 
 Angel One's history rate limit is NOT a reason to give up (11 Dec 2026 fix):
@@ -35,14 +35,17 @@ from autotrade.engine.market_hours import market_close_at
 from autotrade.engine.reporter import EventReporter
 from autotrade.options.contracts import Contract, build_universe
 from autotrade.options.isolation import IsolatedTrack
-from autotrade.options.profiles import OPTIONS_C, OPTIONS_C2, OptionsProfile
-from autotrade.options.shared_feed import OptionsShared, SharedLtpPoller, SharedStrikes
+from autotrade.options.profiles import OPTIONS_C, OPTIONS_C2, OPTIONS_C4, OptionsProfile
+from autotrade.options.shared_feed import STRIKES_GROUP, OptionsShared, SharedLtpPoller, SharedStrikes
 from autotrade.options.track import OptionsTrack
 from autotrade.options.startup_wait import BackgroundGapFill, RateLimitTimeout, RateLimitWait, gap_load
 from autotrade.options.track_c2 import OptionsC2Track
+from autotrade.options.track_c4 import OptionsC4Track
 from autotrade.timeutils import IST, ensure_utc, ist_today, utc_now
 
 logger = logging.getLogger(__name__)
+
+TRACK_CLASSES: dict[str, type[OptionsTrack]] = {OPTIONS_C2.track: OptionsC2Track, OPTIONS_C4.track: OptionsC4Track}
 
 
 def _holidays(repos: Repositories) -> set[date]:
@@ -88,9 +91,10 @@ def build_options_track(
     reporter = EventReporter(repos.audit_log, event_prefix=profile.event_prefix)
     holidays = _holidays(repos)
     universe = build_universe(scrip_rows, ist_today(now), settings.options_underlying,
-                              settings.options_futures_roll_days, holidays)
-    strikes, ltp = shared_parts(shared, settings, universe, gateway, feed)
-    track_class = OptionsC2Track if profile is OPTIONS_C2 else OptionsTrack
+                              settings.options_futures_roll_days, holidays,
+                              same_day_expiry=profile is OPTIONS_C4 and settings.c4_expiry_day_mode == "same")
+    strikes, ltp = shared_parts(shared, settings, universe, gateway, feed, profile.track)
+    track_class = TRACK_CLASSES.get(profile.track, OptionsTrack)
     track = track_class(settings, repos, universe, reporter, feed=feed, spot_fallback=ltp,
                         started_at=now, profile=profile, strikes=strikes)
     if history is not None and not history.empty:
@@ -108,14 +112,19 @@ def build_options_track(
 
 
 def shared_parts(shared: OptionsShared | None, settings: Settings, universe: Any, gateway: Any,
-                 feed: Any) -> tuple[SharedStrikes, SharedLtpPoller]:
-    """The shared strike set and LTP poller (made by the first options track)."""
+                 feed: Any, track: str = "") -> tuple[SharedStrikes, SharedLtpPoller]:
+    """The shared strike set and LTP poller (made by the first options track).
+    A track with another expiry (options_c4 in "same" mode on an expiry day) gets its own
+    strike set with its own websocket group, so it never replaces the shared strikes."""
     shared = shared or OptionsShared()
     if shared.strikes is None or not shared.strikes.same_universe(universe):
-        if shared.strikes is not None:  # should not happen: all tracks use the same settings
-            logger.warning("Options tracks use different contracts; strikes are NOT shared")
-            return (SharedStrikes(universe, feed, settings.options_strikes_each_side),
-                    SharedLtpPoller(index_ltp_fallback(gateway, universe.index)))
+        if shared.strikes is not None:
+            logger.warning("%s uses other option contracts (expiry %s); its strikes are NOT shared",
+                           track or "An options track", universe.expiry)
+            same_index = universe.index.token == shared.strikes.universe.index.token
+            return (SharedStrikes(universe, feed, settings.options_strikes_each_side,
+                                  group=f"{STRIKES_GROUP}_{track or 'other'}"),
+                    shared.ltp if same_index and shared.ltp is not None else SharedLtpPoller(index_ltp_fallback(gateway, universe.index)))
         shared.strikes = SharedStrikes(universe, feed, settings.options_strikes_each_side)
         shared.ltp = SharedLtpPoller(index_ltp_fallback(gateway, universe.index))
     assert shared.ltp is not None

@@ -9,6 +9,8 @@
   during the pause fail at once (RateLimitPaused) without contacting Angel One.
 * Long date ranges are split into chunks Angel One accepts.
 * Returns a pandas DataFrame with timestamps in UTC.
+* Futures volume comes in LOTS from this API; it is converted to QUANTITY, the unit of the
+  live ticks (see futures_volume.py).
 """
 
 from __future__ import annotations
@@ -25,6 +27,7 @@ from autotrade.broker.rate_limit_breaker import RateLimitBreaker, RateLimitPause
 from autotrade.broker.rate_limit_breaker import is_rate_limit_error as is_rate_limit_error  # re-export
 from autotrade.broker.rate_limiter import MultiWindowRateLimiter, RateLimiter
 from autotrade.broker.readonly_gateway import ReadOnlyGateway
+from autotrade.data.futures_volume import quantity_from_history
 from autotrade.errors import LiveTradingDisabledError
 from autotrade.timeutils import IST, ensure_utc
 
@@ -168,6 +171,6 @@ class CandleFetcher:
             }
             rows.extend(self._request_with_retries(params))
 
-        frame = candles_to_dataframe(rows)
+        frame = quantity_from_history(candles_to_dataframe(rows), instrument.exchange, instrument.lot_size)
         in_range = (frame["timestamp"] >= start_utc) & (frame["timestamp"] <= end_utc)
         return frame[in_range].reset_index(drop=True)

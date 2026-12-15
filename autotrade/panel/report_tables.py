@@ -1,5 +1,5 @@
 """Reports as tables (lists of dicts) for the control panel: daily results per
-track, the trade list, the trade journal and options_c vs options_c2 vs options_c3.
+track, the trade list, the trade journal and options_c vs c2 vs c3 vs c4.
 
 Days listed in stats_exclusions are left out unless include_excluded=True;
 exclusion_notes() gives the "Excluded: <dates> (<reason>)" lines to show with them,
@@ -10,15 +10,17 @@ from __future__ import annotations
 from datetime import date, timedelta
 from typing import Any
 
-from autotrade.db.models import EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK
+from autotrade.db.models import (EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK, OPTIONS_TRACK,
+                                 OPTIONS_TRACKS)
 from autotrade.journal.exclusions import load_exclusions
+from autotrade.journal.expiry_day import bought_same_day_expiry, entry_day
 from autotrade.journal.options_compare import (COMPARED, SHORT_NAMES, build_comparison, comparison_rows,
                                               exit_reason_rows)
 from autotrade.journal.report import build_journal_report
 from autotrade.reports.daily_report import build_daily_report
 from autotrade.timeutils import IST
 
-TRACKS = [EQUITY_TRACK, OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK]
+TRACKS = [EQUITY_TRACK, OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK]
 MAX_DAYS = 370  # a year is plenty for one screen
 
 
@@ -88,8 +90,15 @@ def trade_rows(repos: Any, first: date, last: date, tracks: list[str] | None = N
                 "exit (IST)": t.exit_time.astimezone(IST).strftime("%H:%M"),
                 "track": t.track, "symbol": t.symbol, "side": t.direction, "qty": t.quantity,
                 "entry": t.entry_price, "exit": t.exit_price, "reason": t.exit_reason,
+                "expiry day": expiry_note(t, report.expiry_days) if track in OPTIONS_TRACKS else "",
                 "gross": round(t.gross_pnl, 2), "charges": round(t.charges, 2), "NET": round(t.net_pnl, 2)})
     return sorted(rows, key=lambda r: (r["entry (IST)"], r["track"]))
+
+
+def expiry_note(trade: Any, days: set[date]) -> str:
+    if bought_same_day_expiry(trade):
+        return "YES, contract expired that day"
+    return "yes" if entry_day(trade) in days else ""
 
 
 def _num(value: float | None, digits: int = 2) -> float | None:
@@ -113,6 +122,8 @@ def journal_tables(repos: Any, first: date, last: date, track: str,
         {"measure": "NET P&L (Rs)", "value": _num(g.net)},
         {"measure": "Avg minutes in trade", "value": _num(r.avg_minutes_in_trade, 0)},
     ]
+    if track in OPTIONS_TRACKS:
+        summary += [{"measure": label, "value": value} for label, value in r.expiry_facts()]
     outcomes = [{"outcome": k, "signals": v} for k, v in r.outcomes.most_common()]
     skips = [{"skip code": code, "count": n, "most common reason": reason}
              for code, n, reason in r.skip_reasons]

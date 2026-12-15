@@ -55,6 +55,14 @@ OPTIONS_FIELDS = (
       "options_c2_max_stop_pts", "options_c2_max_loss_rupees", "options_c2_breakeven_at_r",
       "options_c2_trail_lock_pct", "options_c2_time_stop_min", "options_c2_time_stop_min_r",
       "options_c2_daily_max_loss", "options_c2_max_trades_per_day", "options_c2_sl_slippage_buffer_pct"),
+    *("options_c4_enabled", "options_c4_capital", "options_c4_trend_candles", "options_c4_pullback_candles",
+      "options_c4_pullback_pct", "options_c4_rsi_long_min", "options_c4_rsi_long_max",
+      "options_c4_rsi_short_min", "options_c4_rsi_short_max", "options_c4_volume_multiplier",
+      "options_c4_entry_start_time", "options_c4_entry_end_time", "options_c4_cooldown_candles",
+      "c4_expiry_day_mode", "options_c4_atr_mult", "options_c4_min_stop_pts", "options_c4_max_stop_pts",
+      "options_c4_max_loss_rupees", "options_c4_breakeven_at_r", "options_c4_trail_lock_pct",
+      "options_c4_time_stop_min", "options_c4_time_stop_min_r", "options_c4_daily_max_loss",
+      "options_c4_max_trades_per_day", "options_c4_sl_slippage_buffer_pct"),
 )
 
 # Robustness settings (timeouts, rate-limit pause, stall handling). Blank = default.
@@ -274,6 +282,39 @@ class Settings(BaseSettings):
     options_c2_max_trades_per_day: int = Field(default=3, ge=1, le=20)
     options_c2_sl_slippage_buffer_pct: float = Field(default=20.0, ge=0, le=200)  # pre-entry check
 
+    # --- OPTIONS PAPER TRACK "options_c4": TREND CONTINUATION entries (paper only) ---
+    # Entry: EMA 9/21 already in trend for TREND_CANDLES closed candles, close on the trend side
+    # of VWAP, a pullback to EMA 9 (touched, or within PULLBACK_PCT) in the last PULLBACK_CANDLES
+    # candles, and a close beyond the previous candle's high (CALL) / low (PUT).
+    # Exits, stop and daily limit work exactly like options_c2, with these own numbers.
+    options_c4_enabled: bool = True  # on by default (owner's decision, Dec 2026)
+    options_c4_capital: float = Field(default=50_000.0, gt=0)  # rupees, its own paper capital
+    options_c4_trend_candles: int = Field(default=2, ge=1, le=20)
+    options_c4_pullback_candles: int = Field(default=3, ge=1, le=20)
+    options_c4_pullback_pct: float = Field(default=0.05, ge=0, le=2)  # 0.05 = 0.05% of EMA 9
+    options_c4_rsi_long_min: float = Field(default=55.0, ge=0, le=100)
+    options_c4_rsi_long_max: float = Field(default=72.0, ge=0, le=100)
+    options_c4_rsi_short_min: float = Field(default=28.0, ge=0, le=100)
+    options_c4_rsi_short_max: float = Field(default=45.0, ge=0, le=100)
+    options_c4_volume_multiplier: float = Field(default=1.2, gt=0, le=20)
+    options_c4_entry_start_time: time = time(9, 30)  # IST
+    options_c4_entry_end_time: time = time(14, 0)  # IST
+    options_c4_cooldown_candles: int = Field(default=3, ge=0, le=75)  # full candles after an exit
+    # On an options expiry day: "next_expiry" = buy the NEXT weekly expiry, "same" = buy the
+    # contract that expires today, "skip" = no new c4 trades that day.
+    c4_expiry_day_mode: Literal["next_expiry", "same", "skip"] = "next_expiry"
+    options_c4_atr_mult: float = Field(default=1.0, ge=0.25, le=5)
+    options_c4_min_stop_pts: float = Field(default=25.0, ge=5, le=500)  # futures points
+    options_c4_max_stop_pts: float = Field(default=60.0, ge=5, le=500)  # futures points
+    options_c4_max_loss_rupees: float = Field(default=1_500.0, ge=100, le=20_000)  # premium, per lot
+    options_c4_breakeven_at_r: float = Field(default=1.0, ge=0.25, le=10)
+    options_c4_trail_lock_pct: float = Field(default=50.0, ge=10, le=95)  # % of the peak gain kept
+    options_c4_time_stop_min: int = Field(default=45, ge=5, le=330)
+    options_c4_time_stop_min_r: float = Field(default=0.5, ge=0, le=10)
+    options_c4_daily_max_loss: float = Field(default=2_000.0, ge=100, le=100_000)  # after charges
+    options_c4_max_trades_per_day: int = Field(default=3, ge=1, le=20)
+    options_c4_sl_slippage_buffer_pct: float = Field(default=20.0, ge=0, le=200)  # pre-entry check
+
     # --- Network timeouts and stall handling (10 Dec 2026 fixes) ---
     # Every Angel One REST call (login, LTP, candles) gives up after this many seconds.
     broker_timeout_seconds: float = Field(default=15.0, gt=0, le=120)
@@ -342,6 +383,15 @@ class Settings(BaseSettings):
                              "OPTIONS_ENTRY_END_TIME < OPTIONS_SQUARE_OFF_TIME")
         if self.options_c2_min_stop_pts > self.options_c2_max_stop_pts:
             raise ValueError("OPTIONS_C2_MIN_STOP_PTS must not be more than OPTIONS_C2_MAX_STOP_PTS")
+        if not (self.options_c4_entry_start_time < self.options_c4_entry_end_time
+                < self.options_square_off_time):
+            raise ValueError("Options c4 times must be in order: OPTIONS_C4_ENTRY_START_TIME < "
+                             "OPTIONS_C4_ENTRY_END_TIME < OPTIONS_SQUARE_OFF_TIME")
+        for low, high in (("options_c4_min_stop_pts", "options_c4_max_stop_pts"),
+                          ("options_c4_rsi_long_min", "options_c4_rsi_long_max"),
+                          ("options_c4_rsi_short_min", "options_c4_rsi_short_max")):
+            if getattr(self, low) > getattr(self, high):
+                raise ValueError(f"{low.upper()} must not be more than {high.upper()}")
         if self.brokerage_min_per_order > self.brokerage_max_per_order:
             raise ValueError("BROKERAGE_MIN_PER_ORDER must not be more than BROKERAGE_MAX_PER_ORDER")
         return self

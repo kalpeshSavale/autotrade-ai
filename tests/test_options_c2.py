@@ -478,12 +478,13 @@ def test_three_way_comparison_and_c2_report(repos) -> None:
     add_trade(repos, OPTIONS_TRACK, 10, 5, -300.0, 70.0, day=DAY)
     add_trade(repos, OPTIONS_C3_TRACK, 10, 5, 450.0, 70.0, reason="TIME_STOP", day=DAY)
     text = format_comparison(build_comparison(repos, DAY, DAY))
-    for expected in ("options_c vs options_c2 vs options_c3", "options_c2 (ATR+trail)", "Largest single win",
+    for expected in ("options_c vs options_c2 vs options_c3 vs options_c4", "options_c2 (ATR+trail)", "Largest single win",
                      "Avg MFE (best move in favour)", "trailing stop", "Rs -300.00 (n=1)", "Rs +450.00 (n=1)",
                      "WARNING: options_c2 (ATR+trail) has only 1 closed trade(s)"):
         assert expected in text, expected
     table = comparison_tables(repos, DAY, DAY)["comparison"]
-    assert set(table[0]) == {"measure", "options_c (SL)", "options_c2 (ATR+trail)", "options_c3 (no SL)"}
+    assert set(table[0]) == {"measure", "options_c (SL)", "options_c2 (ATR+trail)", "options_c3 (no SL)",
+                             "options_c4 (trend)"}
     report = format_options_report(build_options_report(repos, DAY, DAY, OPTIONS_C2_TRACK))
     assert "NIFTY OPTIONS C2 (automatic ATR stop + trailing target)" in report
     assert "AUTO STOP AND TRAILING (options_c2) — 1 of 1 trade(s)" in report and "Reached breakeven    : 1 of 1" in report

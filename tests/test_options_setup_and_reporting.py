@@ -130,7 +130,7 @@ def test_a_failing_group_never_breaks_the_equity_subscription(feed) -> None:
 # ---------------------------------------------------------------- settings and summary
 
 def test_options_track_is_off_by_default_and_summary_says_so() -> None:
-    settings = Settings(_env_file=None, **FAKE_SECRETS)
+    settings = Settings(_env_file=None, **FAKE_SECRETS, options_c4_enabled=False)  # c4 is on by default
     assert settings.options_track_enabled is False
     assert "Options track (C)  : OFF" in format_settings_summary(settings)
     assert options_charges_warning(settings) is None

@@ -19,6 +19,8 @@ from autotrade.timeutils import IST, ensure_utc
 
 logger = logging.getLogger(__name__)
 
+EXPIRY_DAY = "expiry_day"  # True = the trading day was an options expiry day
+
 
 def _r(value: float | None, digits: int = 2) -> float | None:
     return None if value is None else round(float(value), digits)

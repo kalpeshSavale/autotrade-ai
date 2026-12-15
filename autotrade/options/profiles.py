@@ -18,6 +18,11 @@
   switched on by    OPTIONS_TRACK_ENABLED        OPTIONS_C2_ENABLED        OPTIONS_C3_ENABLED
   on any error      off after 20 in a row        off for the day           off for the day
 
+options_c4 (TREND CONTINUATION) uses the exits, stop and limits of options_c2 with its own
+numbers (OPTIONS_C4_...), but DIFFERENT entries: a pullback to EMA 9 in a running trend
+(strategy/trend_continuation.py). Own capital (OPTIONS_C4_CAPITAL), own journal, off for the
+day on any error, on by default (OPTIONS_C4_ENABLED). On an expiry day: C4_EXPIRY_DAY_MODE.
+
 options_c3 is an owner-approved experiment to measure whether stop-losses
 help or hurt. Its results must NEVER be used as the basis for live trading
 rules without a separate review.
@@ -28,7 +33,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from autotrade.config import Settings
-from autotrade.db.models import OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK
+from autotrade.db.models import OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK, OPTIONS_TRACK
 
 EXPERIMENT_NOTE = "EXPERIMENT: no stop-loss, no daily limit, paper only"
 
@@ -51,6 +56,8 @@ class OptionsProfile:
     def capital(self, settings: Settings) -> float:
         if self.track == OPTIONS_C2_TRACK:
             return settings.options_c2_capital
+        if self.track == OPTIONS_C4_TRACK:
+            return settings.options_c4_capital
         return settings.options_c3_capital if self.track == OPTIONS_C3_TRACK else settings.options_capital
 
     def daily_max_loss(self, settings: Settings) -> float | None:
@@ -58,11 +65,15 @@ class OptionsProfile:
             return None
         if self.track == OPTIONS_C2_TRACK:
             return settings.options_c2_daily_max_loss
+        if self.track == OPTIONS_C4_TRACK:
+            return settings.options_c4_daily_max_loss
         return settings.options_daily_max_loss
 
     def enabled(self, settings: Settings) -> bool:
         if self.track == OPTIONS_C2_TRACK:
             return settings.options_c2_enabled
+        if self.track == OPTIONS_C4_TRACK:
+            return settings.options_c4_enabled
         return settings.options_c3_enabled if self.track == OPTIONS_C3_TRACK else settings.options_track_enabled
 
 
@@ -84,4 +95,10 @@ OPTIONS_C2 = OptionsProfile(
     strategy_name="ema_vwap_rsi_options_c2_atr_trail", use_stops=False, use_daily_limit=True,
     daily_stop_key="options_c2_daily_stop", disabled_key="options_c2_disabled", off_for_day_on_error=True)
 
-PROFILES = {p.track: p for p in (OPTIONS_C, OPTIONS_C2, OPTIONS_C3)}
+# Trend continuation entries with the options_c2 exits (options/track_c4.py).
+OPTIONS_C4 = OptionsProfile(
+    track=OPTIONS_C4_TRACK, tag="OPTIONS-C4", event_prefix="options_c4", feed_prefix="options_c4",
+    strategy_name="trend_continuation_options_c4", use_stops=False, use_daily_limit=True,
+    daily_stop_key="options_c4_daily_stop", disabled_key="options_c4_disabled", off_for_day_on_error=True)
+
+PROFILES = {p.track: p for p in (OPTIONS_C, OPTIONS_C2, OPTIONS_C3, OPTIONS_C4)}

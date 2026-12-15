@@ -23,7 +23,7 @@ from autotrade.alerts.startup_state import collect_startup_state
 from autotrade.options.profiles import PROFILES, OptionsProfile
 from autotrade.timeutils import ensure_utc, ist_today
 
-TRACKS = tuple(sorted(PROFILES))  # options_c, options_c2, options_c3
+TRACKS = tuple(sorted(PROFILES))  # options_c, options_c2, options_c3, options_c4
 AUDIT_EVENT = "track_reenabled"
 
 

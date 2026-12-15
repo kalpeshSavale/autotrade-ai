@@ -13,9 +13,9 @@ from autotrade.config import Settings
 from autotrade.db.models import Signal
 from autotrade.engine.reporter import EventReporter
 from autotrade.options.contracts import build_universe
-from autotrade.options.profiles import OPTIONS_C, OPTIONS_C2, OptionsProfile
+from autotrade.options.profiles import OPTIONS_C, OptionsProfile
+from autotrade.options.setup import TRACK_CLASSES
 from autotrade.options.track import OptionsTrack
-from autotrade.options.track_c2 import OptionsC2Track
 from autotrade.timeutils import UTC, ensure_utc
 from tests.conftest import FAKE_SECRETS
 from tests.live_fakes import DAY, ist
@@ -133,18 +133,20 @@ class OptRig:
     """An OptionsTrack on mongomock with a scripted strategy, driven by fake messages."""
 
     def __init__(self, repos, script=None, settings: Settings | None = None, day: date = DAY,
-                 profile: OptionsProfile = OPTIONS_C, history: pd.DataFrame | None = None) -> None:
+                 profile: OptionsProfile = OPTIONS_C, history: pd.DataFrame | None = None,
+                 real_strategy: bool = False, same_day_expiry: bool = False) -> None:
         self.repos = repos
         self.lines: list[str] = []
         self.settings = settings or options_settings()
-        self.universe = build_universe(scrip_rows(), day)
+        self.universe = build_universe(scrip_rows(), day, same_day_expiry=same_day_expiry)
         self.feed = GroupFeed()
         reporter = EventReporter(repos.audit_log, print_fn=self.lines.append,
                                  event_prefix=profile.event_prefix)
-        track_class = OptionsC2Track if profile is OPTIONS_C2 else OptionsTrack
+        track_class = TRACK_CLASSES.get(profile.track, OptionsTrack)
         self.track = track_class(self.settings, repos, self.universe, reporter, feed=self.feed,
                                  started_at=ist(9, 0, day=day), profile=profile)
-        self.track.strategy = ScriptedOptions(script)  # type: ignore[assignment]
+        if not real_strategy:
+            self.track.strategy = ScriptedOptions(script)  # type: ignore[assignment]
         if history is not None:
             self.track.load_history(history)
         self.track.start(ist(9, 0, day=day))

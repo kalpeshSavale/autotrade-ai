@@ -1,7 +1,7 @@
-"""Options journal report (Track C, options_c2, or the options_c3 experiment) for a date range.
+"""Options journal report (Track C, options_c2, options_c4 or the options_c3 experiment) for a date range.
 
 Results (trades, win rate, average win/loss, expectancy, charges, net P&L),
-broken down by exit reason, CE vs PE, hour of entry and days to expiry; the
+broken down by exit reason, CE vs PE, hour of entry, days to expiry and expiry day; the
 average bid/ask spread and slippage cost; the average change in ESTIMATED
 implied volatility; and a rough "loss attribution" for every losing trade.
 
@@ -27,8 +27,9 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from typing import Any
 
-from autotrade.db.models import OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, PaperTrade
+from autotrade.db.models import OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK, OPTIONS_TRACK, PaperTrade
 from autotrade.journal.exclusions import Exclusions, load_exclusions
+from autotrade.journal.expiry_day import SAME_DAY, days_text, expiry_days, trade_label
 from autotrade.journal.report import Group, _day_bounds, _pct, _rs
 from autotrade.timeutils import IST
 
@@ -41,13 +42,14 @@ EXIT_LABELS = {"STOP_LOSS": "SL (stop-loss)", "TARGET": "target", "TIME_STOP": "
                "KILL_SWITCH": "kill switch", "DAILY_LOSS": "daily loss stop",
                "STALE_PREVIOUS_DAY": "left over from an earlier day",
                "TRACK_DISABLED": "track switched off (error)",
-               # options_c2
+               # options_c2 and options_c4
                "AUTO_STOP": "ATR auto stop (futures)", "SIGNAL_CANDLE_STOP": "signal-candle stop",
                "HARD_CAP": "premium hard cap", "BREAKEVEN_STOP": "breakeven stop", "TRAIL_STOP": "trailing stop",
                "STOP_STATE_LOST": "stop state lost (restart)"}
 TRACK_NAMES = {OPTIONS_TRACK: "NIFTY OPTIONS (Track C)",
                OPTIONS_C2_TRACK: "NIFTY OPTIONS C2 (automatic ATR stop + trailing target)",
-               OPTIONS_C3_TRACK: "NIFTY OPTIONS C3 (EXPERIMENT: no stop-loss, no daily limit)"}
+               OPTIONS_C3_TRACK: "NIFTY OPTIONS C3 (EXPERIMENT: no stop-loss, no daily limit)",
+               OPTIONS_C4_TRACK: "NIFTY OPTIONS C4 (trend continuation, stop and trailing like C2)"}
 COSTS, NO_DATA, DIRECTION, IV_DROP, TIME_DECAY, OTHER = (
     "costs (charges/spread)", "not enough data", "direction wrong", "IV drop", "time decay", "other")
 
@@ -107,6 +109,8 @@ class OptionsReport:
     by_hour: dict[int, Group] = field(default_factory=dict)
     by_dte: dict[str, Group] = field(default_factory=dict)
     exclusions: Exclusions | None = None
+    by_expiry_day: dict[str, Group] = field(default_factory=dict)
+    expiry_days: set[date] = field(default_factory=set)  # options expiry days in the period
 
     @property
     def losers(self) -> list[PaperTrade]:
@@ -138,13 +142,15 @@ def load_counted_trades(repos: Any, first_day: date, last_day: date, track: str,
 def build_options_report(repos: Any, first_day: date, last_day: date,
                          track: str = OPTIONS_TRACK, include_excluded: bool = False) -> OptionsReport:
     trades, excl = load_counted_trades(repos, first_day, last_day, track, include_excluded)
-    report = OptionsReport(first_day=first_day, last_day=last_day, trades=trades, track=track, exclusions=excl)
+    report = OptionsReport(first_day=first_day, last_day=last_day, trades=trades, track=track, exclusions=excl,
+                           expiry_days=expiry_days(repos, first_day, last_day, trades))
     for t in trades:
         report.totals.add(t)
         report.by_exit.setdefault(t.exit_reason, Group()).add(t)
         report.by_type.setdefault(_get(t, "option_type") or "unknown", Group()).add(t)
         report.by_hour.setdefault(t.entry_time.astimezone(IST).hour, Group()).add(t)
         report.by_dte.setdefault(dte_bucket(t), Group()).add(t)
+        report.by_expiry_day.setdefault(trade_label(t, report.expiry_days), Group()).add(t)
     return report
 
 
@@ -173,6 +179,7 @@ def format_options_report(r: OptionsReport) -> str:
     if t.trades < MIN_TRADES:
         out.append(f"WARNING: only {t.trades} closed trade(s) — fewer than {MIN_TRADES}. These numbers are "
                    f"NOT statistically meaningful yet; treat them as anecdotes.")
+    out.append(f"Options expiry days in this period: {days_text(r.expiry_days)}")
     out += ["RESULTS (after charges)",
             f"  Trades         : {t.trades} ({t.wins} won, {t.losses} lost)",
             f"  Win rate       : {_pct(t.win_rate)}",
@@ -197,6 +204,10 @@ def format_options_report(r: OptionsReport) -> str:
     out.append("BY DAYS TO EXPIRY (at entry)")
     for bucket in sorted(r.by_dte):
         out.append(_row(bucket, r.by_dte[bucket]))
+    same_day = r.by_expiry_day[SAME_DAY].trades if SAME_DAY in r.by_expiry_day else 0
+    out.append(f"EXPIRY DAY — contracts bought on the day they expire: {same_day}")
+    for label in sorted(r.by_expiry_day):
+        out.append(_row(label, r.by_expiry_day[label]))
 
     spread_in, n_in = r.average("entry", "spread")
     spread_in_pct, _ = r.average("entry", "spread_pct")
@@ -225,8 +236,8 @@ def format_options_report(r: OptionsReport) -> str:
             f"  Avg premium MFE     : {_rs(mfe, signed=False)}  MAE: {_rs(mae, signed=False)}  n={n_mfe}",
             f"  Avg futures move    : {_num(fut, 3, signed=True)}%  n={n_fut}"]
 
-    if r.track == OPTIONS_C2_TRACK:
-        out += c2_stop_lines(r.trades)
+    if r.track in (OPTIONS_C2_TRACK, OPTIONS_C4_TRACK):
+        out += c2_stop_lines(r.trades, r.track)
 
     losers = r.losers
     out.append(f"LOSS ATTRIBUTION (ESTIMATE) — {len(losers)} losing trade(s); flat = futures within "
@@ -242,10 +253,10 @@ def format_options_report(r: OptionsReport) -> str:
     return "\n".join(out)
 
 
-def c2_stop_lines(trades: list[PaperTrade]) -> list[str]:
-    """options_c2: the automatic stop and the trailing stop, from each trade's saved plan."""
+def c2_stop_lines(trades: list[PaperTrade], track: str = OPTIONS_C2_TRACK) -> list[str]:
+    """options_c2 / options_c4: the automatic stop and the trailing stop, from each trade's saved plan."""
     plans = [(t, t.details["plan"]) for t in trades if isinstance(t.details.get("plan"), dict)]
-    out = [f"AUTO STOP AND TRAILING (options_c2) — {len(plans)} of {len(trades)} trade(s) have the stop record"]
+    out = [f"AUTO STOP AND TRAILING ({track}) — {len(plans)} of {len(trades)} trade(s) have the stop record"]
     if not plans:
         return out
     atr, n = _mean([p.get("atr") for _, p in plans])

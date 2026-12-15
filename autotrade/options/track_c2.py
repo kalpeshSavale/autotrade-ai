@@ -49,6 +49,11 @@ NO_PLAN = "STOP_STATE_LOST"
 
 class OptionsC2Track(OptionsTrack):
     URGENT_EXITS = (*OptionsTrack.URGENT_EXITS, AUTO_STOP, CANDLE_STOP)
+    SETTINGS_PREFIX = "options_c2_"  # options_c4 (a subclass) has its own copy of these settings
+
+    def _own(self, name: str) -> Any:
+        """This track's own setting, e.g. _own("atr_mult") = settings.options_c2_atr_mult."""
+        return getattr(self.settings, self.SETTINGS_PREFIX + name)
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         kwargs.setdefault("profile", OPTIONS_C2)
@@ -73,9 +78,9 @@ class OptionsC2Track(OptionsTrack):
 
     def _entry_block_reason(self, now: datetime, check_window: bool = True) -> str | None:
         reason = super()._entry_block_reason(now, check_window)
-        limit = self.settings.options_c2_max_trades_per_day
+        limit = self._own("max_trades_per_day")
         if reason is None and self.executor.trades_today >= limit:
-            reason = f"max {limit} options_c2 trades per day reached"
+            reason = f"max {limit} {self.name} trades per day reached"
         return reason
 
     def _pre_entry_check(self, contract: OptionContract, planned: float, fill: float, q: Quote,
@@ -95,23 +100,23 @@ class OptionsC2Track(OptionsTrack):
             futures, source = pending.signal.price, "signal candle close"
         both = q.bid is not None and q.ask is not None and q.ask >= q.bid
         premium = (q.bid + q.ask) / 2 if both else planned  # type: ignore[operator]
-        points = min(max(atr_value * s.options_c2_atr_mult, s.options_c2_min_stop_pts), s.options_c2_max_stop_pts)
+        points = min(max(atr_value * self._own("atr_mult"), self._own("min_stop_pts")), self._own("max_stop_pts"))
         risk = estimate_risk(contract.option_type, premium, pending.spot, contract.strike, at, contract.expiry,
-                             s.options_risk_free_rate_pct, points, quantity, s.options_c2_max_loss_rupees)
+                             s.options_risk_free_rate_pct, points, quantity, self._own("max_loss_rupees"))
         charges = round_trip_charges(quantity, fill, fill, self.executor.rates).total
         plan = build_plan(
             option_type=contract.option_type, quantity=quantity, entry_price=fill, entry_time=at,
-            atr_value=atr_value, atr_candles=candles, atr_mult=s.options_c2_atr_mult,
-            min_points=s.options_c2_min_stop_pts, max_points=s.options_c2_max_stop_pts,
+            atr_value=atr_value, atr_candles=candles, atr_mult=self._own("atr_mult"),
+            min_points=self._own("min_stop_pts"), max_points=self._own("max_stop_pts"),
             futures_entry=futures, futures_source=source, candle=candle, risk=risk,
-            hard_cap=s.options_c2_max_loss_rupees, breakeven_at_r=s.options_c2_breakeven_at_r,
-            breakeven_charges=charges, trail_lock_pct=s.options_c2_trail_lock_pct,
-            time_stop_min=s.options_c2_time_stop_min, time_stop_min_r=s.options_c2_time_stop_min_r)
+            hard_cap=self._own("max_loss_rupees"), breakeven_at_r=self._own("breakeven_at_r"),
+            breakeven_charges=charges, trail_lock_pct=self._own("trail_lock_pct"),
+            time_stop_min=self._own("time_stop_min"), time_stop_min_r=self._own("time_stop_min_r"))
         if self.daily_max_loss is not None:
             stop_premium = max(round(fill - plan.risk_r / quantity, 2), 0.05)
             check = worst_case_check("LONG", fill, stop_premium, quantity, self.executor.realised_pnl_today,
                                      self.daily_max_loss, self.executor.rates, s.options_slippage_pct,
-                                     stop_buffer_pct=s.options_c2_sl_slippage_buffer_pct)
+                                     stop_buffer_pct=self._own("sl_slippage_buffer_pct"))
             if check.blocked:
                 return check.reason(), {}
         return None, plan.model_dump(mode="json")
@@ -121,7 +126,7 @@ class OptionsC2Track(OptionsTrack):
         self._saved_at = at
 
     def _time_stop_minutes(self) -> int:
-        return self.settings.options_c2_time_stop_min
+        return self._own("time_stop_min")
 
     def _stops_text(self, pos: OptionPosition) -> str:
         p = self.plan

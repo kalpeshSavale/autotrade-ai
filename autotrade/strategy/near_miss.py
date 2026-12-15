@@ -47,17 +47,20 @@ def in_window(candle_end: datetime, start: time, end: time) -> bool:
     return start <= ensure_utc(candle_end).astimezone(IST).time() <= end
 
 
-def check_conditions(flags: Mapping[str, bool] | None, window_ok: bool) -> list[ConditionCheck]:
-    """LONG, plus SHORT if the track may go short. Empty while indicators warm up."""
+def check_conditions(flags: Mapping[str, bool] | None, window_ok: bool,
+                     names: dict[Side, dict[str, str]] = FLAG_NAMES) -> list[ConditionCheck]:
+    """LONG, plus SHORT if the track may go short. Empty while indicators warm up.
+    `names`: condition -> flag (options_c4 has its own conditions)."""
     if not flags or not flags.get("ready"):
         return []
     sides: list[Side] = ["LONG", "SHORT"] if "short_cross" in flags else ["LONG"]
     return [ConditionCheck(side=side, failed=[
-        *(name for name, key in FLAG_NAMES[side].items() if not flags.get(key)),
+        *(name for name, key in names[side].items() if not flags.get(key)),
         *([] if window_ok else [WINDOW])]) for side in sides]
 
 
-def near_miss_texts(symbol: str, flags: Mapping[str, bool] | None, window_ok: bool) -> list[str]:
+def near_miss_texts(symbol: str, flags: Mapping[str, bool] | None, window_ok: bool,
+                    names: dict[Side, dict[str, str]] = FLAG_NAMES) -> list[str]:
     """['LONG SBIN (failed: volume multiple)'] for the live log line."""
     return [f"{c.side} {symbol} (failed: {c.failed[0]})"
-            for c in check_conditions(flags, window_ok) if c.near_miss]
+            for c in check_conditions(flags, window_ok, names) if c.near_miss]

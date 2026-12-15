@@ -2,8 +2,8 @@
 reason / CE vs PE / hour / days to expiry, spread and slippage, estimated IV
 change, and a loss attribution estimate for every losing trade.
 --track picks the track: options_c (Track C, the default), options_c2 (automatic
-ATR stop + trailing target) or options_c3 (the EXPERIMENT without stop-loss /
-daily limit). --compare prints options_c, options_c2 and options_c3 side by side
+ATR stop + trailing target), options_c3 (the EXPERIMENT without stop-loss /
+daily limit) or options_c4 (trend continuation). --compare prints all four side by side
 (trades, win rate, average win/loss, largest win and loss, worst day, expectancy,
 charges, net P&L, exit reasons, time in trade, MFE/MAE, with sample sizes).
 
@@ -27,7 +27,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from autotrade.config import get_settings  # noqa: E402
 from autotrade.db import mongo  # noqa: E402
 from autotrade.db.repositories import Repositories  # noqa: E402
-from autotrade.db.models import OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK  # noqa: E402
+from autotrade.db.models import OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK, OPTIONS_TRACK  # noqa: E402
 from autotrade.journal.options_compare import build_comparison, format_comparison  # noqa: E402
 from autotrade.journal.options_report import build_options_report, format_options_report  # noqa: E402
 from autotrade.timeutils import ist_today  # noqa: E402
@@ -39,11 +39,12 @@ def main(argv: list[str] | None = None) -> int:
                         help="first trading date YYYY-MM-DD (default: today in India)")
     parser.add_argument("--to", dest="last", type=date.fromisoformat, default=None,
                         help="last trading date YYYY-MM-DD (default: same as --from)")
-    parser.add_argument("--track", choices=[OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK],
-                        default=OPTIONS_TRACK, help="options_c (default), options_c2 (ATR stop + trailing) "
-                                                    "or options_c3 (experiment without stop-loss)")
+    parser.add_argument("--track", choices=[OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK],
+                        default=OPTIONS_TRACK, help="options_c (default), options_c2 (ATR stop + trailing), "
+                                                    "options_c3 (experiment without stop-loss) or "
+                                                    "options_c4 (trend continuation)")
     parser.add_argument("--compare", action="store_true",
-                        help="show options_c, options_c2 and options_c3 side by side")
+                        help="show options_c, options_c2, options_c3 and options_c4 side by side")
     parser.add_argument("--include-excluded", action="store_true",
                         help="also count days marked as excluded from statistics")
     args = parser.parse_args(argv)

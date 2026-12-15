@@ -8,6 +8,10 @@ On the server:
 
 Shows every candle with a fresh EMA cross and the condition(s) that failed, how often
 each condition failed, and the "near misses" (all but one condition true).
+"live seen: yes / no" says whether the live trader recorded the same result for that candle.
+--track options_c4 shows its own rules, plus a HINDSIGHT view (an estimate, not real trades) of
+what it would have done on the stored candles:
+    .\\.venv\\Scripts\\python.exe scripts\\signal_diagnostics.py --from 2026-12-09 --to 2026-12-15 --track options_c4
 --all lists every near miss (normally the ones without a cross are cut after 40 lines).
 It only READS MongoDB: no broker, no trades, nothing is changed. Times are IST.
 """
@@ -21,9 +25,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from autotrade.config import get_settings  # noqa: E402
 from autotrade.db import mongo  # noqa: E402
-from autotrade.db.models import EQUITY_TRACK, OPTIONS_TRACK  # noqa: E402
 from autotrade.db.repositories import Repositories  # noqa: E402
-from autotrade.journal.signal_diagnostics import build_diagnostics, format_diagnostics  # noqa: E402
+from autotrade.journal.signal_diagnostics import DIAGNOSED_TRACKS, build_diagnostics, format_diagnostics  # noqa: E402
 from autotrade.timeutils import ist_today  # noqa: E402
 
 
@@ -33,7 +36,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="first trading date YYYY-MM-DD (default: today in India)")
     parser.add_argument("--to", dest="last", type=date.fromisoformat, default=None,
                         help="last trading date YYYY-MM-DD (default: same as --from)")
-    parser.add_argument("--track", choices=[OPTIONS_TRACK, EQUITY_TRACK], required=True)
+    parser.add_argument("--track", choices=list(DIAGNOSED_TRACKS), required=True)
     parser.add_argument("--all", action="store_true", help="list every near miss")
     args = parser.parse_args(argv)
     first = args.first or ist_today()

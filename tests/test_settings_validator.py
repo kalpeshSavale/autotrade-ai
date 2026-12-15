@@ -39,7 +39,7 @@ def make(**overrides) -> Settings:
 def test_safe_defaults_pass_every_track():
     s = make()
     risks = {r.track: r for r in track_risks(s)}
-    assert set(risks) == {EQUITY_TRACK, OPTIONS_TRACK, OPTIONS_C2_TRACK}
+    assert set(risks) == {EQUITY_TRACK, OPTIONS_TRACK, OPTIONS_C2_TRACK, "options_c4"}
     assert all(r.ok for r in risks.values())
     assert worst_case_conflicts(s) == []
     assert conflict_problems(s) == {}
@@ -111,11 +111,11 @@ def test_options_c3_is_exempt():
 
 
 def test_switched_off_tracks_are_not_checked():
-    s = make(options_track_enabled=False, options_c2_enabled=False, options_sl_rupees=5000,
+    s = make(options_track_enabled=False, options_c2_enabled=False, options_c4_enabled=False, options_sl_rupees=5000,
              options_c2_daily_max_loss=100)
     assert [r.track for r in track_risks(s)] == [EQUITY_TRACK]
     assert worst_case_conflicts(s) == []
-    assert len(track_risks(s, include_disabled=True)) == 3
+    assert len(track_risks(s, include_disabled=True)) == 4
 
 
 def test_problems_keyed_by_daily_limit_field():

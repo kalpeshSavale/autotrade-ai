@@ -1,4 +1,4 @@
-"""Things the three options tracks (options_c, options_c2, options_c3) SHARE.
+"""Things the options tracks (options_c, options_c2, options_c3, options_c4) SHARE.
 
 What happened on 11 Dec 2026 (13:15:15-13:15:17, and again later): NIFTY spot
 sat right between two strikes (e.g. 25925, between 25900 and 25950). Each
@@ -13,6 +13,8 @@ SharedStrikes (ONE strike set and ONE websocket group "options_strikes"):
 * The ATM moves at most once every 60 seconds.
 * Contracts a track MUST see (its held option, the option of an entry that is
   being filled) are added at once, without waiting: exits are never delayed.
+* Exception: options_c4 with C4_EXPIRY_DAY_MODE=same uses another expiry than the other
+  tracks on an expiry day. Only then it gets its own strike set and its own group.
 * This only decides which strikes are SUBSCRIBED. Which option a track BUYS is
   unchanged (the strike nearest to spot at the fill); that strike is always in
   the set, because the set is ATM +/- N strikes and the shared ATM is at most
@@ -79,7 +81,9 @@ class SharedStrikes:
         clock: Callable[[], datetime] = utc_now,
         margin: float = HYSTERESIS_POINTS,
         min_change: timedelta = MIN_ATM_CHANGE,
+        group: str = STRIKES_GROUP,  # websocket group; two strike sets must never share one
     ) -> None:
+        self.group = group
         self.universe = universe
         self.feed = feed
         self.each_side = each_side
@@ -139,7 +143,7 @@ class SharedStrikes:
             self._changed_at = ensure_utc(now or self.clock())
         self.atm, self.tokens = atm, new_tokens
         if self.feed is not None:
-            self.feed.set_group(STRIKES_GROUP, SNAP_QUOTE_MODE, NSE_FO, self.tokens)
+            self.feed.set_group(self.group, SNAP_QUOTE_MODE, NSE_FO, self.tokens)
         logger.info("OPTIONS strikes (shared by all options tracks): ATM %g, %d tokens", atm, len(new_tokens))
         return True
 

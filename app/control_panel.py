@@ -446,7 +446,7 @@ def page_reports(ctx: Any) -> None:
                         help="Days marked as excluded (see the 'Excluded days' tab) are normally left out "
                              "of every statistic. Switch on to count them anyway.")
     daily, trades, journal, compare, excluded = st.tabs(
-        ["Daily", "Trades", "Journal", "Options c vs c2 vs c3", "Excluded days"])
+        ["Daily", "Trades", "Journal", "Options c vs c2 vs c3 vs c4", "Excluded days"])
     try:
         with daily:
             show_notes(exclusion_notes(ctx.repos, first, last, include_excluded=include))
@@ -469,9 +469,11 @@ def page_reports(ctx: Any) -> None:
                 table(rows)
         with compare:
             st.caption("options_c2 = automatic ATR stop + trailing target. options_c3 = EXPERIMENT (no "
-                       "stop-loss, target or daily limit; paper only). Each number shows its sample size (n). "
+                       "stop-loss, target or daily limit; paper only). options_c4 = trend continuation entries "
+                       "with the options_c2 exits. Each number shows its sample size (n). "
                        "Never use these results for live trading rules without a separate review.")
-            show_notes(exclusion_notes(ctx.repos, first, last, ["options_c", "options_c2", "options_c3"], include))
+            show_notes(exclusion_notes(ctx.repos, first, last, ["options_c", "options_c2", "options_c3",
+                                                                "options_c4"], include))
             for title, rows in comparison_tables(ctx.repos, first, last, include).items():
                 st.markdown(f"**{title.capitalize()}**")
                 table(rows)

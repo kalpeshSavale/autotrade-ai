@@ -8,6 +8,7 @@ from typing import Any, Iterable
 import pandas as pd
 from pymongo import ASCENDING, DESCENDING, UpdateOne
 
+from autotrade.data.futures_volume import fix_stored_lots
 from autotrade.db import mongo
 from autotrade.db.models import Candle, Signal, track_query
 from autotrade.db.repo_base import Repository, to_document
@@ -57,7 +58,7 @@ class CandleRepository(Repository[Candle]):
         rows = [c.model_dump(include=set(CANDLE_FIELDS)) for c in candles]
         frame = pd.DataFrame(rows, columns=CANDLE_FIELDS)
         frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
-        return frame
+        return fix_stored_lots(symbol, frame)  # old futures candles: lots -> quantity
 
     def latest_timestamp(self, symbol: str, interval: str = DEFAULT_INTERVAL) -> datetime | None:
         doc = self.collection.find_one({"symbol": symbol, "interval": interval},

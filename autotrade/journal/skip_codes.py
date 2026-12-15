@@ -15,6 +15,10 @@ SKIP_CODES: list[tuple[str, tuple[str, ...]]] = [
     ("KILL_SWITCH", ("kill switch",)),
     ("DAILY_LOSS", ("daily loss", "daily max loss", "options track stopped")),
     ("DB_DOWN", ("mongodb",)),
+    # options_c4 only
+    ("EXPIRY_DAY", ("options expiry day",)),
+    ("COOLDOWN", ("cooldown: waiting",)),
+    ("LEG_USED", ("trend leg already used",)),
     ("TIME_WINDOW", ("entry window",)),
     ("SQUARE_OFF", ("square-off",)),
     ("MAX_TRADES", ("trades per day",)),

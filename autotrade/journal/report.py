@@ -17,14 +17,16 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 from typing import Any, Iterable
 
-from autotrade.db.models import (EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, OPTIONS_TRACKS,
-                                 PaperTrade, Signal)
+from autotrade.db.models import (EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK, OPTIONS_TRACK,
+                                 OPTIONS_TRACKS, PaperTrade, Signal)
 from autotrade.journal.exclusions import Exclusions, load_exclusions
+from autotrade.journal.expiry_day import bought_same_day_expiry, days_text, entry_day, expiry_days
 from autotrade.timeutils import IST, UTC
 
 TRACK_TITLES = {EQUITY_TRACK: "EQUITY (Track A)", OPTIONS_TRACK: "NIFTY OPTIONS (Track C)",
                 OPTIONS_C3_TRACK: "NIFTY OPTIONS C3 (EXPERIMENT: no stop-loss, no daily limit)",
-                OPTIONS_C2_TRACK: "NIFTY OPTIONS C2 (automatic ATR stop + trailing target)"}
+                OPTIONS_C2_TRACK: "NIFTY OPTIONS C2 (automatic ATR stop + trailing target)",
+                OPTIONS_C4_TRACK: "NIFTY OPTIONS C4 (trend continuation, stop and trailing like C2)"}
 NO_OUTCOME = "NOT RECORDED"  # signals saved before the journal existed
 
 
@@ -90,6 +92,7 @@ class JournalReport:
     by_hour: dict[int, Group] = field(default_factory=dict)
     by_symbol: dict[str, Group] = field(default_factory=dict)
     exclusions: Exclusions | None = None
+    expiry_days: set[date] = field(default_factory=set)  # options tracks: expiry days in the range
 
     @property
     def outcomes(self) -> Counter[str]:
@@ -104,6 +107,12 @@ class JournalReport:
         for s in skipped:
             examples[s.skip_code or "OTHER"][s.skip_reason or ""] += 1
         return [(code, n, examples[code].most_common(1)[0][0]) for code, n in counts.most_common()]
+
+    def expiry_facts(self) -> list[tuple[str, str]]:
+        """Options tracks only: expiry days in the period and what was bought on them."""
+        return [("Expiry days in this period", days_text(self.expiry_days)),
+                ("Trades opened on an expiry day", str(sum(entry_day(t) in self.expiry_days for t in self.trades))),
+                ("... that expired the same day", str(sum(bought_same_day_expiry(t) for t in self.trades)))]
 
     def average(self, name: str) -> tuple[float | None, int]:
         return _mean(getattr(t, name) for t in self.trades)
@@ -145,6 +154,8 @@ def build_journal_report(repos: Any, first_day: date, last_day: date,
             entries -= repos.paper_orders.count_entries_between(day_start, day_end, track=track)
     report = JournalReport(track=track, first_day=first_day, last_day=last_day, signals=signals,
                            trades=trades, entries=entries, exclusions=excl)
+    if track in OPTIONS_TRACKS:
+        report.expiry_days = expiry_days(repos, first_day, last_day, trades)
     for trade in trades:
         report.totals.add(trade)
         hour = trade.entry_time.astimezone(IST).hour
@@ -195,6 +206,9 @@ def format_journal_report(r: JournalReport) -> str:
         out.append("SKIP REASONS")
         for code, count, example in r.skip_reasons:
             out.append(f"  {code:<20} {count:>4}  e.g. \"{example}\"")
+
+    if r.track in OPTIONS_TRACKS:
+        out += ["EXPIRY DAY", *(f"  {label:<30}: {value}" for label, value in r.expiry_facts())]
 
     out += ["RESULTS (after charges)", f"  Closed trades  : {t.trades} ({t.wins} won, {t.losses} lost)",
             f"  Win rate       : {_pct(t.win_rate)}",

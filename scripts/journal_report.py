@@ -2,7 +2,7 @@
 charges, net P&L, results by hour and by symbol, and average MFE/MAE.
 
 Run from the project folder (PowerShell):
-    .\\.venv\\Scripts\\python.exe scripts\\journal_report.py                                  # today, both tracks
+    .\\.venv\\Scripts\\python.exe scripts\\journal_report.py                                  # today, all tracks
     .\\.venv\\Scripts\\python.exe scripts\\journal_report.py --from 2026-12-01 --to 2026-12-09
     .\\.venv\\Scripts\\python.exe scripts\\journal_report.py --from 2026-12-01 --track equity_a
 Days listed in stats_exclusions are left out (the report says which and why);
@@ -19,13 +19,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from autotrade.config import get_settings  # noqa: E402
 from autotrade.db import mongo  # noqa: E402
-from autotrade.db.models import EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK  # noqa: E402
+from autotrade.db.models import (EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK,  # noqa: E402
+                                 OPTIONS_TRACK)
 from autotrade.db.repositories import Repositories  # noqa: E402
 from autotrade.journal.report import build_journal_report, format_journal_report  # noqa: E402
 from autotrade.timeutils import ist_today  # noqa: E402
 
 TRACKS = {"equity_a": [EQUITY_TRACK], "options_c": [OPTIONS_TRACK], "options_c2": [OPTIONS_C2_TRACK],
-          "options_c3": [OPTIONS_C3_TRACK], "all": [EQUITY_TRACK, OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK]}
+          "options_c3": [OPTIONS_C3_TRACK], "options_c4": [OPTIONS_C4_TRACK],
+          "all": [EQUITY_TRACK, OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK]}
 
 
 def main(argv: list[str] | None = None) -> int:

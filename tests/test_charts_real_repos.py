@@ -22,8 +22,8 @@ import numpy as np
 import pytest
 
 from autotrade.config import Settings
-from autotrade.db.models import (EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, Candle,
-                                 PaperTrade, Position, Signal)
+from autotrade.db.models import (EQUITY_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK, OPTIONS_TRACK,
+                                 Candle, PaperTrade, Position, Signal)
 from autotrade.db.repositories import Repositories
 from autotrade.options.c2_rules import build_plan
 from autotrade.panel import code_freshness
@@ -108,15 +108,16 @@ def repos(db) -> Repositories:
     r.paper_trades.insert(trade("LT", EQUITY_TRACK, TRADE_DAY, 10, 35, 4000.0, 4048.0, "TARGET", 3976.0, 4048.0,
                                 qty=1))
     # --- 11 Dec: options tracks, all from the same futures signals
-    for track in (OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK):
+    for track in (OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK):
         r.signals.insert(signal(FUT, TRADE_DAY, 11, 0, track, "ENTERED", entered_symbol=CE))
         r.signals.insert(signal(FUT, TRADE_DAY, 13, 15, track, "SKIPPED", side="SHORT", skip_code="DAILY_LIMIT",
                                 skip_reason="daily max loss reached"))
     snaps = {"entry": {"future": 25930.0}, "exit": {"future": 25890.0}}
     r.paper_trades.insert(trade(CE, OPTIONS_TRACK, TRADE_DAY, 11, 5, 180.0, 176.15, "STOP_LOSS", 176.15, 189.62,
                                 **snaps))
-    r.paper_trades.insert(trade(CE, OPTIONS_C2_TRACK, TRADE_DAY, 11, 5, 180.0, 186.9, "TRAIL_STOP", 0.0, 0.0,
-                                plan=c2_plan(TRADE_DAY), **snaps))
+    for track in (OPTIONS_C2_TRACK, OPTIONS_C4_TRACK):
+        r.paper_trades.insert(trade(CE, track, TRADE_DAY, 11, 5, 180.0, 186.9, "TRAIL_STOP", 0.0, 0.0,
+                                    plan=c2_plan(TRADE_DAY), **snaps))
     r.paper_trades.insert(trade(CE, OPTIONS_C3_TRACK, TRADE_DAY, 11, 5, 180.0, 171.0, "OPPOSITE_CROSS", 0.0, 0.0,
                                 **snaps))
     r.paper_trades.insert(trade(PE, OPTIONS_C3_TRACK, TRADE_DAY, 13, 20, 150.0, 158.0, "TIME_STOP", 0.0, 0.0))
@@ -124,7 +125,7 @@ def repos(db) -> Repositories:
     # --- 10 Dec: signals only
     r.signals.insert(signal("BEL", SIGNAL_DAY, 14, 50, EQUITY_TRACK, "SKIPPED", skip_code="TIME_WINDOW",
                             skip_reason="outside the entry window"))
-    for track in (OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK):
+    for track in (OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK):
         r.signals.insert(signal(FUT, SIGNAL_DAY, 14, 10, track, "SKIPPED", skip_code="TIME_WINDOW",
                                 skip_reason="after 14:00"))
     return r
@@ -134,6 +135,7 @@ EXPECTED_TRADES = {  # (charts, entries, exits, SL lines, target lines) on 11 De
     EQUITY_TRACK: (3, 2, 2, 2, 2),  # BEL, LT (trades) + POWERGRID (skipped signal)
     OPTIONS_TRACK: (1, 2, 2, 1, 1),  # entry/exit on the premium AND the futures panel
     OPTIONS_C2_TRACK: (1, 2, 2, 3, 0),  # stepped stop + futures ATR stop + candle stop, no target
+    OPTIONS_C4_TRACK: (1, 2, 2, 3, 0),  # the same stop lines as options_c2
     OPTIONS_C3_TRACK: (2, 3, 3, 0, 0),  # no stop-loss, no target by design (PE trade has no futures snapshot)
 }
 

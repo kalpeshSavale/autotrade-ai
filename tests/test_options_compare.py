@@ -15,9 +15,9 @@ from pathlib import Path
 import pytest
 
 from autotrade.config import Settings
-from autotrade.db.models import OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, PaperTrade
+from autotrade.db.models import OPTIONS_C3_TRACK, OPTIONS_TRACK, PaperTrade
 from autotrade.db.repositories import Repositories
-from autotrade.journal.options_compare import build_comparison, format_comparison
+from autotrade.journal.options_compare import COMPARED, build_comparison, format_comparison
 from autotrade.journal.options_report import build_options_report, format_options_report
 from tests.live_fakes import ist
 
@@ -74,7 +74,7 @@ def test_comparison_numbers(filled) -> None:
 def test_comparison_text(filled) -> None:
     text = format_comparison(build_comparison(filled, D1, D2))
     for expected in [
-        "OPTIONS COMPARISON — options_c vs options_c2 vs options_c3 — 09 Dec 2026 to 10 Dec 2026",
+        "OPTIONS COMPARISON — options_c vs options_c2 vs options_c3 vs options_c4 — 09 Dec 2026 to 10 Dec 2026",
         "EXPERIMENT: no stop-loss, no target, no daily limit, paper only",
         "WARNING: options_c (SL) has only 3 closed trade(s) — fewer than 30",
         "WARNING: options_c3 (no SL) has only 3 closed trade(s) — fewer than 30",
@@ -88,7 +88,7 @@ def test_comparison_text(filled) -> None:
 
 
 def test_no_warning_with_30_trades_each(repos) -> None:
-    for track in (OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK):
+    for track in COMPARED:
         for n in range(30):
             add(repos, track, D1, 9 + n % 5, 10.0, "TIME_STOP", 5, 1.0)
     text = format_comparison(build_comparison(repos, D1, D1))

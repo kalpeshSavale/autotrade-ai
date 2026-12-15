@@ -43,7 +43,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from typing import Any, Callable
 
 import pandas as pd
@@ -64,7 +64,7 @@ from autotrade.options.executor import LOTS_PER_TRADE, OptionPosition, OptionsPa
 from autotrade.options.shared_feed import SharedStrikes
 from autotrade.options.profiles import EXPERIMENT_NOTE, OPTIONS_C, OptionsProfile
 from autotrade.options.quotes import Quote, parse_message
-from autotrade.options.snapshot import market_snapshot, signal_snapshot
+from autotrade.options.snapshot import EXPIRY_DAY, market_snapshot, signal_snapshot
 from autotrade.risk.loss_precheck import worst_case_check
 from autotrade.broker.rest_ltp import REST_SOURCE
 from autotrade.risk.risk_manager import FEED_DOWN_REASON, LOOP_STALLED_REASON, RiskManager
@@ -149,6 +149,7 @@ class OptionsTrack:
         self.journal = TradeJournal(repos)  # replaced by the runner's (run + strategy version)
         # Futures candles still downloading in the background (start-up gap): no entries until in.
         self.gap_fill: Any = None
+        self._live_candles: set[pd.Timestamp] = set()  # complete candles built from ticks in this run
 
     # ------------------------------------------------------------ start-up
 
@@ -187,9 +188,10 @@ class OptionsTrack:
             break  # at most one
         self._enforce_daily_limit(now)
         extra = f" — {EXPERIMENT_NOTE}" if self.profile.experiment else ""
+        today = " (today is an options expiry day)" if self.universe.expiry_day else ""
         self.reporter.info(
             f"{self.tag} track ready{extra}: signals from {self.future_symbol}; options expiry "
-            f"{self.universe.expiry:%d %b %Y}; lot size {self.universe.lot_size}; "
+            f"{self.universe.expiry:%d %b %Y}{today}; lot size {self.universe.lot_size}; "
             f"strike step {self.universe.strike_step:g}")
 
     def load_history(self, frame: pd.DataFrame) -> int:
@@ -214,9 +216,11 @@ class OptionsTrack:
         if not frame.empty:
             frame = frame[CANDLE_COLUMNS].copy()
             frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
-            # Live candles (already in the history) win over downloaded ones of the same time.
-            self.history = self._tidy(pd.concat([frame, self.history], ignore_index=True)
-                                      .drop_duplicates(subset="timestamp", keep="last"))
+            # Complete candles built live in this run win; everything else (older, or incomplete
+            # live candles) is replaced by the downloaded one. MongoDB gets the SAME rows as the
+            # history in memory, so stored candles always show what the strategy used.
+            frame = frame[~frame["timestamp"].isin(self._live_candles)]
+            self.history = self._tidy(pd.concat([self.history, frame], ignore_index=True))
             try:
                 self.repos.candles.upsert_dataframe(self.future_symbol, frame)
             except DatabaseUnavailable:
@@ -318,12 +322,14 @@ class OptionsTrack:
         row["timestamp"] = pd.to_datetime(row["timestamp"], utc=True)
         self.history = self._tidy(pd.concat([self.history, row], ignore_index=True)
                                   if not self.history.empty else row)
+        if not partial:
+            self._live_candles.add(row["timestamp"].iloc[0])
         if partial:
             self.reporter.info(f"{self.tag} {ist_clock(end)} — {self.future_symbol} candle incomplete "
                                f"(started mid-candle); no signal from it")
             return
         signal, flags = self.strategy.evaluate_latest(self.future_symbol, self.history, now=end)
-        diag = BatchDiagnostics()
+        diag = self._diagnostics()
         diag.add(flags)
         self.reporter.emit("candle_batch",
                            f"{self.tag} {ist_clock(end)} — {self.future_symbol} close {candle.close:.2f}, "
@@ -338,8 +344,8 @@ class OptionsTrack:
                     (pos.contract.option_type == "PE" and flags.get("cross")):
                 self._request_exit("OPPOSITE_CROSS", end)
         self._on_closed_candle(candle, end)
-        window_ok = in_window(end, self.settings.options_entry_start_time, self.settings.options_entry_end_time)
-        self.reporter.near_misses(end, near_miss_texts(self.future_symbol, flags, window_ok), f"{self.tag} ")
+        window_ok = in_window(end, *self._entry_window())
+        self.reporter.near_misses(end, self._near_misses(flags, window_ok), f"{self.tag} ")
 
         if signal is None:
             return
@@ -366,8 +372,8 @@ class OptionsTrack:
     # ------------------------------------------------------------ entries
 
     def _entry_block_reason(self, now: datetime, check_window: bool = True) -> str | None:
-        s = self.settings
         t = now.astimezone(IST).time()
+        first, last = self._entry_window()
         if self.stopped_reason:
             return f"options track stopped for today: {self.stopped_reason}"
         if self.risk.manual_kill_switch_active():
@@ -384,9 +390,8 @@ class OptionsTrack:
             return f"max 1 open options position (holding {self.executor.position.contract.trading_symbol})"
         if self.pending_exit is not None:
             return "an exit is still pending"
-        if check_window and not (s.options_entry_start_time <= t <= s.options_entry_end_time):
-            return (f"outside options entry window {s.options_entry_start_time:%H:%M}-"
-                    f"{s.options_entry_end_time:%H:%M} IST (now {t:%H:%M})")
+        if check_window and not (first <= t <= last):
+            return f"outside options entry window {first:%H:%M}-{last:%H:%M} IST (now {t:%H:%M})"
         if self.daily_max_loss is not None and self.executor.daily_pnl() <= -self.daily_max_loss:
             return f"options daily max loss {rupees(self.daily_max_loss)} reached"
         return None
@@ -460,7 +465,16 @@ class OptionsTrack:
             at=at, note=f"Spot {pending.spot:.2f} -> ATM {contract.strike:g} {contract.option_type} "
                         f"(1 lot); time stop {time_stop}", **self._entry_alert_details(pos))
 
-    # ------------------------------------------------------------ hooks (options_c2 overrides them)
+    # ------------------------------------------------------------ hooks (options_c2 / options_c4 override them)
+
+    def _entry_window(self) -> tuple[time, time]:
+        return self.settings.options_entry_start_time, self.settings.options_entry_end_time
+
+    def _diagnostics(self) -> BatchDiagnostics:
+        return BatchDiagnostics()
+
+    def _near_misses(self, flags: dict[str, bool] | None, window_ok: bool) -> list[str]:
+        return near_miss_texts(self.future_symbol, flags, window_ok)
 
     def _pre_entry_check(self, contract: OptionContract, planned: float, fill: float, q: Quote,
                          pending: PendingEntry, at: datetime) -> tuple[str | None, dict[str, Any]]:
@@ -625,9 +639,9 @@ class OptionsTrack:
             atm = self.universe.atm_strike(spot.ltp) if spot is not None else None
         except Exception:
             atm = None
-        return signal_snapshot(end, spot.ltp if spot else None, spot.timestamp if spot else None,
-                               signal.price, self.last_future.ltp if self.last_future else None,
-                               atm, option_type)
+        return {**signal_snapshot(end, spot.ltp if spot else None, spot.timestamp if spot else None,
+                                  signal.price, self.last_future.ltp if self.last_future else None,
+                                  atm, option_type), EXPIRY_DAY: self.universe.expiry_day}
 
     def _fill_snapshot(self, contract: OptionContract, at: datetime, planned: float, fill: float,
                        q: Quote | None, spot: float | None = None) -> dict[str, Any]:
@@ -637,9 +651,9 @@ class OptionsTrack:
         elif spot is not None and (self.spot is None or self.spot.ltp != spot):
             spot_at = at  # came from the read-only LTP fallback just now, not the feed
         fut = self.last_future
-        return market_snapshot(contract, at, planned, fill, q.bid if q else None, q.ask if q else None,
-                               spot, spot_at, fut.ltp if fut else None, fut.timestamp if fut else None,
-                               self.settings.options_risk_free_rate_pct)
+        return {**market_snapshot(contract, at, planned, fill, q.bid if q else None, q.ask if q else None,
+                                  spot, spot_at, fut.ltp if fut else None, fut.timestamp if fut else None,
+                                  self.settings.options_risk_free_rate_pct), EXPIRY_DAY: self.universe.expiry_day}
 
     # ------------------------------------------------------------ subscriptions
 

@@ -149,7 +149,7 @@ Then open http://127.0.0.1:8501 in a browser on the same PC. Its pages are:
   5-minute values, no look-ahead), volume with the 1.5× average line, and RSI with the
   allowed band. Markers show signals (skipped ones in grey, with the reason), entries and
   exits (with exit reason and net P&L). Stop-loss and target lines run from entry to exit;
-  for options_c2 the stop is drawn as a stepped line through every recorded move.
+  for options_c2 and options_c4 the stop is drawn as a stepped line through every recorded move.
   Options tracks show the NIFTY futures (signal source) above the option premium, and
   the two panels zoom together. Tap a row of "Trades today" to open its chart. In market
   hours the page refreshes every 15 s, and open positions show their current stop-loss,
@@ -160,12 +160,44 @@ Then open http://127.0.0.1:8501 in a browser on the same PC. Its pages are:
   `scripts\start_trading_day.ps1` in a new window. Stop is graceful.
 * **Settings** — forms per track. Every change is written to the audit log and sent
   as a Telegram message.
-* **Reports** (daily, trades, journal, options c vs c2 vs c3, excluded days), **Setup** (setup
+* **Reports** (daily, trades, journal, options c vs c2 vs c3 vs c4, excluded days), **Setup** (setup
   checks, public IP for Atlas) and **Logs** (redacted logs and stall dumps).
 
 The panel never shows secrets. Optional password: put
 `PANEL_PASSWORD=<hash from scripts\hash_panel_password.py>` in `.env`.
 For the Linux server (systemd + Tailscale), see `deploy/README.md`.
+
+## Options track c4 (trend continuation, PAPER ONLY, on by default)
+
+Track c needs a FRESH EMA cross. Track c4 looks for a trend that is already running, pulls back and
+then continues. It buys 1 lot of the ATM CALL (up) or PUT (down) when ALL of this is true on a
+closed 5-minute NIFTY futures candle:
+
+* trend: EMA 9 and EMA 21 in the same order for at least 2 closed candles; close on the trend side of VWAP
+* pullback: the price touched EMA 9 (or came within 0.05%) in the last 3 candles, the signal candle included
+* continuation: close above the previous candle's high (CALL) / below its low (PUT)
+* RSI 55–72 (CALL) / 28–45 (PUT); volume at least 1.2x the 20-candle average
+* entries 09:30–14:00, max 3 trades a day, 3 full candles of waiting after an exit, and only
+  1 entry per trend leg (until the EMAs cross again)
+
+The stop, trailing, hard cap, time stop and daily max loss work like c2, with c4's own numbers
+(Settings page → "Options track c4"). Capital Rs 50,000. Any error switches only c4 off for the day.
+Switch it off with `options_c4_enabled`.
+
+**Expiry day:** `c4_expiry_day_mode` = `next_expiry` (default: buy the NEXT weekly expiry), `same` (buy
+the contract that expires today) or `skip` (no new c4 trades that day). Tracks c, c2 and c3 always use
+the next expiry on an expiry day. The journal, options_report and Charts show "expiry day", and
+whether a contract was bought on the very day it expires.
+
+What c4 would have done in the past (HINDSIGHT on stored candles, estimated option prices):
+
+```powershell
+.\.venv\Scripts\python.exe scripts\signal_diagnostics.py --from 2026-12-09 --to 2026-12-15 --track options_c4
+```
+
+`signal_diagnostics.py` also prints "live seen: yes / no" on every line: did the live trader record
+the same result for that candle? If it says "no (live failed: ...)", the stored candle differs from
+the one the trader used.
 
 ## Options track c2 (automatic stop + trailing target)
 

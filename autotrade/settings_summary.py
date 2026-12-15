@@ -74,6 +74,7 @@ def format_settings_summary(settings: Settings, unknown_keys: list[str] | None =
     lines += format_options_summary(s)
     lines += format_options_c2_summary(s)
     lines += format_options_c3_summary(s)
+    lines += format_options_c4_summary(s)
     for key in unknown_keys or []:
         lines.append(f"  WARNING: .env has '{key}', which the bot does not use (check the spelling)")
     if move_keys:
@@ -100,7 +101,8 @@ CHARGES_PAGE_HINT = ("Check Angel One's official charges page (angelone.in -> Pr
 
 def options_charges_warning(settings: Settings) -> str | None:
     """Startup warning while the options charges have not been checked by a person."""
-    any_options = settings.options_track_enabled or settings.options_c2_enabled or settings.options_c3_enabled
+    any_options = (settings.options_track_enabled or settings.options_c2_enabled or settings.options_c3_enabled
+                   or settings.options_c4_enabled)
     if not any_options or settings.options_charges_verified:
         return None
     return ("WARNING: OPTIONS CHARGES ARE UNVERIFIED — options P&L may be off. " + CHARGES_PAGE_HINT)
@@ -182,6 +184,40 @@ def format_options_c3_summary(settings: Settings) -> list[str]:
         "  C3 is an approved PAPER experiment; never use it for live trading rules without a review.",
     ]
     if not (s.options_track_enabled or s.options_c2_enabled):
+        warning = options_charges_warning(s)
+        if warning:
+            lines.append(f"  {warning}")
+    return lines
+
+
+def format_options_c4_summary(settings: Settings) -> list[str]:
+    """The options_c4 block (trend continuation entries, options_c2 exits)."""
+    s = settings
+    if not s.options_c4_enabled:
+        return ["  Options C4         : OFF (OPTIONS_C4_ENABLED=true runs the trend continuation paper track)"]
+    lines = [
+        "  --- OPTIONS C4: trend continuation entries, stop and trailing like C2, paper only ---",
+        f"  C4 capital         : {_rupees(s.options_c4_capital)} (separate from all other tracks)",
+        f"  C4 trend           : EMA {s.strategy_ema_fast}/{s.strategy_ema_slow} in trend for "
+        f"{s.options_c4_trend_candles} closed candles, close on the trend side of VWAP",
+        f"  C4 trigger         : EMA {s.strategy_ema_fast} touched (or within {s.options_c4_pullback_pct:g}%) in the "
+        f"last {s.options_c4_pullback_candles} candles, then a close beyond the previous candle",
+        f"  C4 filters         : RSI long {s.options_c4_rsi_long_min:g}-{s.options_c4_rsi_long_max:g}, short "
+        f"{s.options_c4_rsi_short_min:g}-{s.options_c4_rsi_short_max:g}; volume >= "
+        f"{s.options_c4_volume_multiplier:g}x avg({s.strategy_volume_avg_period})",
+        f"  C4 stop            : futures ATR(14, 5-min) x {s.options_c4_atr_mult:g}, kept within "
+        f"{s.options_c4_min_stop_pts:g}-{s.options_c4_max_stop_pts:g} pts, or a close beyond the signal candle; "
+        f"hard cap {_rupees(s.options_c4_max_loss_rupees)} per lot",
+        f"  C4 trailing        : breakeven + charges at {s.options_c4_breakeven_at_r:g}R, then keep "
+        f"{s.options_c4_trail_lock_pct:g}% of the peak gain; time stop {s.options_c4_time_stop_min} minutes if "
+        f"below {s.options_c4_time_stop_min_r:g}R",
+        f"  C4 daily limits    : max loss {_rupees(s.options_c4_daily_max_loss)} (after charges, with the "
+        f"pre-entry check), max {s.options_c4_max_trades_per_day} trades, {s.options_c4_cooldown_candles} candles "
+        f"wait after an exit, 1 entry per trend leg",
+        f"  C4 entry window    : {s.options_c4_entry_start_time:%H:%M}-{s.options_c4_entry_end_time:%H:%M} IST; "
+        f"forced exit {s.options_square_off_time:%H:%M}; on an expiry day: {s.c4_expiry_day_mode}",
+    ]
+    if not (s.options_track_enabled or s.options_c2_enabled or s.options_c3_enabled):
         warning = options_charges_warning(s)
         if warning:
             lines.append(f"  {warning}")

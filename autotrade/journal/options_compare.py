@@ -1,10 +1,12 @@
-"""Side-by-side comparison of the options paper tracks, all on the same NIFTY futures signals:
+"""Side-by-side comparison of the options paper tracks (options_c, c2 and c3 use the same signals):
 
   options_c   fixed premium stop-loss (Rs per lot) and a fixed target
   options_c2  automatic stop from the futures ATR + a trailing target
   options_c3  EXPERIMENT: no stop-loss, no target, no daily limit
+  options_c4  DIFFERENT entries (trend continuation), the same kind of exits as options_c2
 
-The difference in their results is mostly the effect of the exit rules. For each
+Between options_c, c2 and c3 the difference is mostly the effect of the exit rules; between
+options_c2 and options_c4 it is mostly the effect of the entry rules. For each
 track: trades, win rate, average win / loss, largest win, largest loss, worst day,
 expectancy, total charges, net P&L, exit reasons, average time in trade and MFE /
 MAE (the best / worst move while the trade was open). Every number shows its
@@ -24,15 +26,16 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import Any
 
-from autotrade.db.models import OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_TRACK, PaperTrade
+from autotrade.db.models import OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK, OPTIONS_TRACK, PaperTrade
 from autotrade.journal.exclusions import Exclusions
+from autotrade.journal.expiry_day import bought_same_day_expiry, days_text, entry_day, expiry_days
 from autotrade.journal.options_report import EXIT_LABELS, MIN_TRADES, load_counted_trades
 from autotrade.journal.report import Group, _pct, _rs
 from autotrade.timeutils import IST
 
-COMPARED = (OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK)
+COMPARED = (OPTIONS_TRACK, OPTIONS_C2_TRACK, OPTIONS_C3_TRACK, OPTIONS_C4_TRACK)
 SHORT_NAMES = {OPTIONS_TRACK: "options_c (SL)", OPTIONS_C2_TRACK: "options_c2 (ATR+trail)",
-               OPTIONS_C3_TRACK: "options_c3 (no SL)"}
+               OPTIONS_C3_TRACK: "options_c3 (no SL)", OPTIONS_C4_TRACK: "options_c4 (trend)"}
 COLUMN = 22
 
 
@@ -104,6 +107,7 @@ class Comparison:
     first_day: date
     last_day: date
     stats: dict[str, TrackStats]
+    expiry_days: set[date] = field(default_factory=set)
 
 
 def build_comparison(repos: Any, first_day: date, last_day: date, include_excluded: bool = False) -> Comparison:
@@ -111,7 +115,8 @@ def build_comparison(repos: Any, first_day: date, last_day: date, include_exclud
     for track in COMPARED:
         trades, excl = load_counted_trades(repos, first_day, last_day, track, include_excluded)
         stats[track] = TrackStats(track, trades, excl)
-    return Comparison(first_day, last_day, stats)
+    days = expiry_days(repos, first_day, last_day, [t for s in stats.values() for t in s.trades])
+    return Comparison(first_day, last_day, stats, days)
 
 
 def exclusion_notes(c: Comparison) -> list[str]:
@@ -132,10 +137,12 @@ def _cell(value: Any) -> str:
 def format_comparison(c: Comparison) -> str:
     days = c.first_day.strftime("%d %b %Y") if c.first_day == c.last_day else \
         f"{c.first_day:%d %b %Y} to {c.last_day:%d %b %Y}"
-    out = ["=" * 100, f"OPTIONS COMPARISON — {' vs '.join(COMPARED)} — {days} (IST, paper trading)",
+    out = ["=" * 124, f"OPTIONS COMPARISON — {' vs '.join(COMPARED)} — {days} (IST, paper trading)",
            "options_c2 = automatic stop (futures ATR or signal candle) + premium hard cap + trailing target.",
            "options_c3 = EXPERIMENT: no stop-loss, no target, no daily limit, paper only.",
-           "Never use these results for live trading rules without a separate review.", "=" * 100]
+           "options_c4 = trend continuation entries (pullback to EMA 9), exits like options_c2.",
+           f"Options expiry days in this period: {days_text(c.expiry_days)}",
+           "Never use these results for live trading rules without a separate review.", "=" * 124]
     out += exclusion_notes(c)
     for track in COMPARED:
         n = len(c.stats[track].trades)
@@ -188,6 +195,8 @@ def comparison_rows(c: Comparison) -> list[tuple[str, ...]]:
     row("Expectancy per trade", lambda s: _rs(s.group.expectancy))
     row("Total charges", lambda s: _rs(s.group.charges, signed=False))
     row("NET P&L (after charges)", lambda s: _rs(s.group.net))
+    row("Trades on an expiry day", lambda s: sum(entry_day(t) in c.expiry_days for t in s.trades))
+    row("Same-day-expiry contracts bought", lambda s: sum(bought_same_day_expiry(t) for t in s.trades))
     row("Avg time in trade", lambda s: f"{s.avg_minutes:.0f} min" if s.avg_minutes is not None else None)
     row("Avg MFE (best move in favour)", lambda s: excursion(s, "mfe", 0))
     row("Avg MAE (worst move against)", lambda s: excursion(s, "mae", 0))

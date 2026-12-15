@@ -8,7 +8,9 @@ tested with mongomock:
   (indicators/technicals.py). Each value only uses that candle and earlier ones:
   no look-ahead, exactly what the strategy saw when that candle closed,
 * markers: SIGNAL (entered or pending), SKIPPED (grey), ENTRY, EXIT,
-* level lines: stop-loss and target from entry to exit; options_c2 draws its
+* options tracks: a note when the day is an options EXPIRY DAY, and on each entry whether the
+  contract expires that same day,
+* level lines: stop-loss and target from entry to exit; options_c2 / options_c4 draw their
   stop as a STEPPED line from every recorded stop move,
 * the "Trades today" rows and open positions (live mode: current SL / target and
   unrealised P&L).
@@ -27,13 +29,16 @@ import pandas as pd
 from pymongo import ASCENDING, DESCENDING
 
 from autotrade.config import Settings
-from autotrade.db.models import OPTIONS_C2_TRACK, OPTIONS_TRACKS, PaperTrade, Position, Signal
+from autotrade.data.futures_volume import fix_stored_lots
+from autotrade.db.models import OPTIONS_C2_TRACK, OPTIONS_C4_TRACK, OPTIONS_TRACKS, PaperTrade, Position, Signal
 from autotrade.engine.live_session import HEARTBEAT_KEY
 from autotrade.indicators.technicals import add_indicators
+from autotrade.journal.expiry_day import SAME_DAY, bought_same_day_expiry, expiry_days
 from autotrade.strategy.ema_vwap_rsi import EmaVwapRsiConfig, rule_conditions
 from autotrade.timeutils import IST, UTC, ensure_utc
 
-TRACKS = ("equity_a", "options_c", "options_c2", "options_c3")
+TRACKS = ("equity_a", "options_c", "options_c2", "options_c3", "options_c4")
+AUTO_STOP_TRACKS = (OPTIONS_C2_TRACK, OPTIONS_C4_TRACK)  # their stop moves are in the trade's plan
 TIMEFRAMES = {"5-min": "FIVE_MINUTE", "1-min": "ONE_MINUTE"}
 SIGNAL_INTERVAL = "FIVE_MINUTE"
 WARMUP_CANDLES = 150  # earlier 5-min candles (2 days): EMA 21 / RSI 14 match the strategy's values
@@ -73,12 +78,21 @@ def load_candles(repos: Any, symbol: str, day: date, interval: str = "FIVE_MINUT
     if frame.empty:
         return frame
     frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True)
-    return (frame.drop_duplicates(subset="timestamp", keep="last").sort_values("timestamp")
-            .reset_index(drop=True))
+    frame = (frame.drop_duplicates(subset="timestamp", keep="last").sort_values("timestamp")
+             .reset_index(drop=True))
+    return fix_stored_lots(symbol, frame)  # old futures candles: lots -> quantity
 
 
-def strategy_config(settings: Settings) -> EmaVwapRsiConfig:
-    return EmaVwapRsiConfig.from_settings(settings)
+def strategy_config(settings: Settings, track: str = "") -> EmaVwapRsiConfig:
+    """Indicator periods, RSI bands and volume limit to draw. options_c4 has its own bands and limit."""
+    cfg = EmaVwapRsiConfig.from_settings(settings)
+    if track != OPTIONS_C4_TRACK:
+        return cfg
+    s = settings
+    return cfg.model_copy(update={
+        "rsi_long_min": s.options_c4_rsi_long_min, "rsi_long_max": s.options_c4_rsi_long_max,
+        "rsi_short_min": s.options_c4_rsi_short_min, "rsi_short_max": s.options_c4_rsi_short_max,
+        "volume_multiplier": s.options_c4_volume_multiplier})
 
 
 def with_indicators(candles: pd.DataFrame, cfg: EmaVwapRsiConfig, day: date | None = None) -> pd.DataFrame:
@@ -168,6 +182,8 @@ def trade_markers(trade: PaperTrade, options: bool = False) -> list[Marker]:
     panel: Panel = "premium" if options else "price"
     entry_text = (f"<b>ENTRY</b> {trade.direction} {trade.symbol} x{trade.quantity}<br>"
                   f"{_ist(trade.entry_time)} at {_fmt(trade.entry_price)}")
+    if options and bought_same_day_expiry(trade):
+        entry_text += f"<br><b>EXPIRY DAY</b>: {SAME_DAY}"
     exit_text = (f"<b>EXIT</b> {trade.exit_reason}<br>{_ist(trade.exit_time)} at {_fmt(trade.exit_price)}<br>"
                  f"Net P&L Rs {_fmt(trade.net_pnl)} (charges Rs {_fmt(trade.charges)})")
     markers = [Marker("ENTRY", trade.entry_time, trade.entry_price, entry_text, panel, trade.direction),
@@ -202,7 +218,7 @@ def stop_target_lines(stop: float | None, target: float | None, start: datetime,
 
 
 def c2_stop_lines(plan: dict[str, Any], end: datetime, live: bool = False) -> list[Line]:
-    """options_c2: its stop as recorded, move by move.
+    """options_c2 / options_c4: the stop as recorded, move by move.
 
     * Premium panel, STEPPED: the hard cap from entry, then every breakeven / trailing
       move (each level holds until the next move or the exit).
@@ -251,7 +267,7 @@ def _as_utc(value: Any) -> datetime:
 
 def trade_lines(trade: PaperTrade, options: bool = False) -> list[Line]:
     panel: Panel = "premium" if options else "price"
-    plan = trade.details.get("plan") if trade.track == OPTIONS_C2_TRACK else None
+    plan = trade.details.get("plan") if trade.track in AUTO_STOP_TRACKS else None
     if plan:
         return c2_stop_lines(plan, trade.exit_time)
     return stop_target_lines(trade.stop_loss, trade.target, trade.entry_time, trade.exit_time, panel)
@@ -260,7 +276,7 @@ def trade_lines(trade: PaperTrade, options: bool = False) -> list[Line]:
 def position_lines(position: Position, now: datetime, options: bool = False) -> list[Line]:
     """CURRENT stop-loss / target of an open position, from entry to now."""
     panel: Panel = "premium" if options else "price"
-    plan = position.details.get("plan") if position.track == OPTIONS_C2_TRACK else None
+    plan = position.details.get("plan") if position.track in AUTO_STOP_TRACKS else None
     if plan:
         return c2_stop_lines(plan, now, live=True)
     return stop_target_lines(position.stop_loss, position.target, position.opened_at, now, panel, live=True)
@@ -347,6 +363,7 @@ class ChartData:
     rsi_band_short: tuple[float, float] | None = None
     volume_multiplier: float = 1.5
 
+    expiry_day: bool = False  # options tracks: this day was an options expiry day
     no_data: bool = False  # nothing at all for this day (yet): show NO_DATA, not an empty chart
 
     @property
@@ -368,6 +385,13 @@ NO_DATA = "No data for this date yet."
 STOP_KINDS = ("STOP", "STOP_STEPS", "FUTURES_STOP", "CANDLE_STOP")
 
 
+def expiry_day_note(trades: list[PaperTrade]) -> str:
+    same_day = sorted({t.symbol for t in trades if bought_same_day_expiry(t)})
+    bought = f"contracts bought that expired the same day: {', '.join(same_day)}" if same_day else \
+        "no contract that expired the same day was bought"
+    return f"EXPIRY DAY: NIFTY weekly options expired on this day; {bought}."
+
+
 def build_chart(repos: Any, settings: Settings, track: str, symbol: str, day: date,
                 interval: str = "FIVE_MINUTE", option_symbol: str | None = None,
                 activity: DayActivity | None = None, now: datetime | None = None) -> ChartData:
@@ -376,7 +400,7 @@ def build_chart(repos: Any, settings: Settings, track: str, symbol: str, day: da
     The price panel always uses 5-min candles: the strategy's own timeframe, so the
     EMA / VWAP / RSI values are the ones the strategy saw. `interval` (5-min or 1-min)
     is used for the option premium panel."""
-    cfg = strategy_config(settings)
+    cfg = strategy_config(settings, track)
     activity = activity or day_activity(repos, track, day)
     options = is_options(track)
     candles = with_indicators(load_candles(repos, symbol, day, SIGNAL_INTERVAL), cfg, day)
@@ -410,6 +434,9 @@ def build_chart(repos: Any, settings: Settings, track: str, symbol: str, day: da
         data.open_pnl[p.symbol] = unrealised_pnl(p)
     if candles.empty and not data.markers and (data.premium is None or data.premium.empty):
         data.no_data, data.notes = True, [NO_DATA]  # e.g. today before the market opens
+    elif options and day in expiry_days(repos, day, day, activity.trades):
+        data.expiry_day = True
+        data.notes.insert(0, expiry_day_note(activity.trades))
     return data
 
 

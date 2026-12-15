@@ -161,13 +161,14 @@ class OptionCandleRecorder:
 
 
 
-def build_recorder(universe: Any, db: Any, guard: Any = None) -> OptionCandleRecorder:
-    """For the trader: every option contract of the options universe (only SUBSCRIBED strikes
+def build_recorder(universes: Iterable[Any], db: Any, guard: Any = None) -> OptionCandleRecorder:
+    """For the trader: every option contract of the tracks' universes (normally all the same; only SUBSCRIBED strikes
     ever tick). Writes with a PLAIN candle repository, not the guarded one: a failed chart
     write is dropped, never queued and never saved to the unsaved-writes file."""
     from autotrade.db.repo_market import CandleRepository
 
     repo = CandleRepository(db)
-    tokens = {token: contract.trading_symbol for token, contract in universe.by_token().items()}
+    tokens = {token: contract.trading_symbol for universe in universes
+              for token, contract in universe.by_token().items()}
     available = (lambda: bool(guard.available)) if guard is not None else (lambda: True)
     return OptionCandleRecorder(tokens, repo.upsert_many, db_available=available)
