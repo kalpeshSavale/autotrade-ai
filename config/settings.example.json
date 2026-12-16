@@ -110,6 +110,7 @@
   "stall_exit_minutes": 10,
   "panel_host": "auto",
   "panel_port": 8501,
+  "panel_remember_days": 30,
   "bot_control_backend": "auto",
   "bot_service_name": "autotrade-bot",
   "bot_systemd_use_sudo": true

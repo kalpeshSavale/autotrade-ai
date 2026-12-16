@@ -245,7 +245,7 @@ def test_build_equity_chart(stored, settings):
     data = build_chart(stored, settings, EQUITY_TRACK, STOCK, DAY)
     assert len(data.candles) == 75 and data.premium is None
     assert sorted(m.kind for m in data.markers) == ["ENTRY", "EXIT", "SIGNAL", "SKIPPED"]
-    assert [line.kind for line in data.lines] == ["STOP", "TARGET"]
+    assert [line.kind for line in data.lines] == ["ENTRY", "EXIT", "STOP", "TARGET"]
     assert data.rsi_band == (55.0, 70.0) and data.rsi_band_short is None
     fig = build_figure(data)
     names = [t.name for t in fig.data]
@@ -419,9 +419,12 @@ def test_charts_page_renders_and_opens_a_clicked_trade(monkeypatch, tmp_path, db
     at.selectbox(key="chart_track").set_value(OPTIONS_TRACK).run()
     assert not at.exception, at.exception
     text = all_text(at)
-    assert "NIFTY15DEC2626000CE" in text and "NIFTY15DEC2625950PE" in text
-    assert "No premium candles stored for NIFTY15DEC2626000CE" in text
+    assert "NIFTY 15 DEC 26000 CE" in text and "NIFTY 15 DEC 25950 PE" in text
+    assert "No premium candles stored for NIFTY 15 DEC 26000 CE" in text
     assert at.selectbox(key="chart_symbol").value == "NIFTY15DEC2626000CE"
     at.selectbox(key="chart_symbol").set_value("NIFTY15DEC2625950PE").run()
-    assert not at.exception and "No premium candles stored for NIFTY15DEC2625950PE" in all_text(at)
+    assert not at.exception and "No premium candles stored for NIFTY 15 DEC 25950 PE" in all_text(at)
+    at.radio(key="chart_zoom").set_value("Day").run()
+    at.toggle(key="chart_legend").set_value(True).run()
+    assert not at.exception and not at.error
     assert ctx.bot.calls == []  # read-only: no control action of any kind

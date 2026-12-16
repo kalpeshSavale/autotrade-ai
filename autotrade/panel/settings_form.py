@@ -160,6 +160,7 @@ LABELS: dict[str, tuple[str, str]] = {
     # display only
     "panel_host": ("Panel address", "auto = this computer + its Tailscale address (needs PANEL_PASSWORD); 127.0.0.1 = this computer only."),
     "panel_port": ("Panel port", "Port of the panel (default 8501)."),
+    "panel_remember_days": ("Remember a device (days)", "How long \"Remember this device\" skips the panel password (1 to 90)."),
     "bot_control_backend": ("Bot control", "systemd (Linux server), local (Windows) or auto."),
     "bot_service_name": ("systemd service", "Name of the bot's systemd service."),
     "bot_systemd_use_sudo": ("Use sudo for systemctl", "The panel calls 'sudo -n systemctl ...' (see deploy/README.md)."),
@@ -225,7 +226,8 @@ GROUPS: list[Group] = [
         "strategy_rsi_short_max", "strategy_volume_multiplier", "strategy_warmup_bars", "allow_short"]),
 ]
 
-DISPLAY_ONLY = ["panel_host", "panel_port", "bot_control_backend", "bot_service_name", "bot_systemd_use_sudo"]
+DISPLAY_ONLY = ["panel_host", "panel_port", "panel_remember_days", "bot_control_backend", "bot_service_name",
+                "bot_systemd_use_sudo"]
 STRATEGY_FIELDS = next(g.fields for g in GROUPS if g.key == STRATEGY_GROUP)
 
 

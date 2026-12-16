@@ -151,11 +151,20 @@ Then open http://127.0.0.1:8501 in a browser on the same PC. Its pages are:
   exits (with exit reason and net P&L). Stop-loss and target lines run from entry to exit;
   for options_c2 and options_c4 the stop is drawn as a stepped line through every recorded move.
   Options tracks show the NIFTY futures (signal source) above the option premium, and
-  the two panels zoom together. Tap a row of "Trades today" to open its chart. In market
+  the two panels zoom together. Every panel title names the instrument, exchange, timeframe
+  and date. Entry, SL, target and exit have price tags at the right axis. Tap a row of
+  "Trades today" to open its chart, zoomed to one hour around that trade (buttons 30m / 1h /
+  Day; the legend can be switched on). "Fill vs market" compares each fill with the high and
+  low of its candle and shows the slippage; a fill outside that range is marked red. In market
   hours the page refreshes every 15 s, and open positions show their current stop-loss,
   target and unrealised P&L. Option premium candles (1-min and 5-min) are stored from
   the live ticks of the subscribed strikes from 15 Dec 2026 onwards, with no extra
   Angel One requests. Earlier days show only the entry and exit points.
+* **Market Explainer** (read only, English or Hinglish) — what NIFTY futures or one stock is
+  doing in plain words, which entry conditions of options_c and options_c4 are met or missing,
+  what each track would do with a complete setup (option, stop, target, maximum loss), the real
+  paper record of each track, a glossary and a timeline with one line per 5-minute candle. It is
+  rule-based (no AI), uses only closed candles and can't place orders. It is not advice.
 * **Controls** — Start, Stop, Restart and the kill switch. On Windows, Start runs
   `scripts\start_trading_day.ps1` in a new window. Stop is graceful.
 * **Settings** — forms per track. Every change is written to the audit log and sent
@@ -165,6 +174,12 @@ Then open http://127.0.0.1:8501 in a browser on the same PC. Its pages are:
 
 The panel never shows secrets. Optional password: put
 `PANEL_PASSWORD=<hash from scripts\hash_panel_password.py>` in `.env`.
+With "Remember this device" the password is not asked again for 30 days
+(`panel_remember_days`). This needs the `https://` address of `tailscale serve` or
+http://127.0.0.1 on the same PC, because the login cookie is only sent over a safe connection.
+"Log out" in the side menu ends it for this device or for all devices. After 5 wrong
+passwords in 5 minutes the login form is locked until those 5 minutes have passed. The signing
+secret is in `config/panel_login.json` (made automatically, not in git): don't share that file.
 For the Linux server (systemd + Tailscale), see `deploy/README.md`.
 
 ## Options track c4 (trend continuation, PAPER ONLY, on by default)

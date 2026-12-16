@@ -203,7 +203,7 @@ def test_open_position_on_the_chart(repos, settings):
     chart = [c for c in charts_for_day(repos, settings, EQUITY_TRACK, TRADE_DAY, now=ist(14, 30, day=TRADE_DAY))
              if c.symbol == "BEL"][0]
     assert chart.open_pnl == {"BEL": 16.0}
-    assert sum(line.live for line in chart.lines) == 2
+    assert [line.kind for line in chart.lines if line.live] == ["ENTRY", "STOP", "TARGET"]
 
 
 # ---------------------------------------------------------------- the page on an empty day

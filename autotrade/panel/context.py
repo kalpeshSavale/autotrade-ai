@@ -18,6 +18,7 @@ from autotrade.db import mongo
 from autotrade.db.repositories import Repositories
 from autotrade.log_redaction import install_log_redaction, short_error
 from autotrade.ops.bot_control import BotControl, create_bot_control
+from autotrade.panel.device_login import LOGIN_FILE
 from autotrade.timeutils import utc_now
 
 LOG_DIR = PROJECT_ROOT / "logs"
@@ -36,6 +37,7 @@ class PanelContext:
     public_ip: Callable[[], str | None] = public_ip
     run_checks: Callable[[], list[Any]] | None = None
     health_check: Callable[[], list[Any]] | None = None
+    login_file: Path = LOGIN_FILE  # secret of the remembered devices (not in git)
     extra: dict[str, Any] = field(default_factory=dict)
 
 

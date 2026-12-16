@@ -10,8 +10,9 @@ tested with mongomock:
 * markers: SIGNAL (entered or pending), SKIPPED (grey), ENTRY, EXIT,
 * options tracks: a note when the day is an options EXPIRY DAY, and on each entry whether the
   contract expires that same day,
-* level lines: stop-loss and target from entry to exit; options_c2 / options_c4 draw their
+* level lines: entry, exit, stop-loss and target from entry to exit; options_c2 / options_c4 draw their
   stop as a STEPPED line from every recorded stop move,
+* each fill compared with the market (panel/chart_trades.py),
 * the "Trades today" rows and open positions (live mode: current SL / target and
   unrealised P&L).
 
@@ -34,6 +35,9 @@ from autotrade.db.models import OPTIONS_C2_TRACK, OPTIONS_C4_TRACK, OPTIONS_TRAC
 from autotrade.engine.live_session import HEARTBEAT_KEY
 from autotrade.indicators.technicals import add_indicators
 from autotrade.journal.expiry_day import SAME_DAY, bought_same_day_expiry, expiry_days
+from autotrade.panel.chart_trades import OUTSIDE as FILL_OUTSIDE
+from autotrade.panel.chart_trades import Fill, current_stop, position_fill, trade_fills
+from autotrade.panel.instrument_names import contract_name, exchange_of
 from autotrade.strategy.ema_vwap_rsi import EmaVwapRsiConfig, rule_conditions
 from autotrade.timeutils import IST, UTC, ensure_utc
 
@@ -122,18 +126,28 @@ class Marker:
     text: str  # hover text
     panel: Panel = "price"
     side: str | None = None
+    alert: bool = False  # the fill is outside the candle's high-low range
 
 
 @dataclass
 class Line:
     """A level drawn over time. stepped=True: the value holds until the next point."""
 
-    kind: str  # STOP, TARGET, STOP_STEPS, FUTURES_STOP, CANDLE_STOP
+    kind: str  # ENTRY, EXIT, STOP, TARGET, STOP_STEPS, FUTURES_STOP, CANDLE_STOP
     label: str
     points: list[tuple[datetime, float]]
     panel: Panel = "price"
     stepped: bool = False
     live: bool = False  # an OPEN position (the line ends at "now")
+    key: str = ""  # the trade it belongs to (TradeRow.key)
+
+    @property
+    def tag(self) -> str:
+        """Text at the right axis: "SL 1523.13"."""
+        name = {"ENTRY": "Entry", "EXIT": "Exit", "TARGET": "Target", "FUTURES_STOP": "SL futures",
+                "CANDLE_STOP": "SL candle"}.get(self.kind, "SL")
+        reason = f" {self.label}" if self.kind == "EXIT" else ""
+        return f"{name} {self.points[-1][1]:.2f}{reason}" if self.points else name
 
 
 def _fmt(value: Any, digits: int = 2) -> str:
@@ -151,21 +165,24 @@ INDICATOR_NAMES = {"close": "close", "ema_fast": "EMA fast", "ema_slow": "EMA sl
                    "atr": "ATR"}
 
 
-def signal_markers(signals: list[Signal]) -> list[Marker]:
-    """SIGNAL (entered / pending) and SKIPPED markers with the reason and the indicator
-    values of the signal candle."""
+def signal_markers(signals: list[Signal], trades: list[PaperTrade] | None = None) -> list[Marker]:
+    """SIGNAL (entered / pending) and SKIPPED markers with the reason, the indicator values of the
+    signal candle and the result of its trade."""
     markers = []
+    results = {t.signal_id: t for t in trades or [] if t.signal_id}
     for s in signals:
         values = "<br>".join(f"{INDICATOR_NAMES.get(k, k)}: {_fmt(v)}" for k, v in s.indicators.items())
         skipped = s.outcome == "SKIPPED"
         head = f"<b>{'SKIPPED ' if skipped else ''}{s.side} signal</b> ({_ist(s.timestamp)} candle)"
-        lines = [head, s.reason]
+        lines = [head, f"Price {_fmt(s.price)}", s.reason]
         if skipped:
             lines.append(f"Skip reason: {s.skip_reason or s.skip_code or 'not recorded'}")
         elif s.outcome == "ENTERED" and s.entered_symbol:
             lines.append(f"Entered: {s.entered_symbol}")
         if values:
             lines.append(values)
+        if s.signal_id in results:
+            lines.append(f"Trade result: net P&L Rs {_fmt(results[s.signal_id].net_pnl)}")
         markers.append(Marker(kind="SKIPPED" if skipped else "SIGNAL", at=s.timestamp, price=s.price,
                               text="<br>".join(lines), side=s.side))
     return markers
@@ -181,7 +198,8 @@ def trade_markers(trade: PaperTrade, options: bool = False) -> list[Marker]:
     futures panel at the futures price of the fill (when it was recorded)."""
     panel: Panel = "premium" if options else "price"
     entry_text = (f"<b>ENTRY</b> {trade.direction} {trade.symbol} x{trade.quantity}<br>"
-                  f"{_ist(trade.entry_time)} at {_fmt(trade.entry_price)}")
+                  f"{_ist(trade.entry_time)} at {_fmt(trade.entry_price)}<br>"
+                  f"Trade result: net P&L Rs {_fmt(trade.net_pnl)}")
     if options and bought_same_day_expiry(trade):
         entry_text += f"<br><b>EXPIRY DAY</b>: {SAME_DAY}"
     exit_text = (f"<b>EXIT</b> {trade.exit_reason}<br>{_ist(trade.exit_time)} at {_fmt(trade.exit_price)}<br>"
@@ -201,7 +219,8 @@ def trade_markers(trade: PaperTrade, options: bool = False) -> list[Marker]:
 def position_markers(position: Position, options: bool = False) -> list[Marker]:
     """ENTRY marker of an OPEN position."""
     text = (f"<b>ENTRY</b> (open) {position.symbol} x{abs(position.quantity)}<br>"
-            f"{_ist(position.opened_at)} at {_fmt(position.avg_price)}")
+            f"{_ist(position.opened_at)} at {_fmt(position.avg_price)}<br>"
+            f"Unrealised P&L Rs {_fmt(unrealised_pnl(position)) if position.last_price else 'unknown'}")
     return [Marker("ENTRY", position.opened_at, position.avg_price, text, "premium" if options else "price",
                    "LONG" if position.quantity >= 0 else "SHORT")]
 
@@ -326,21 +345,43 @@ class TradeRow:
     exit_price: float | None
     exit_reason: str
     pnl: float | None  # closed: net P&L; open: unrealised (before exit charges)
+    stop: float | None = None  # options_c2 / c4: the last stop level
+    target: float | None = None
+    slippage: float | None = None  # rupees lost to slippage (open position: entry only)
+    held: float | None = None  # minutes
 
     def as_dict(self) -> dict[str, Any]:
-        return {"Status": self.status, "Symbol": self.symbol, "Side": self.side, "Qty": self.quantity,
+        return {"Status": self.status, "Symbol": contract_name(self.symbol), "Exchange": exchange_of(self.symbol),
+                "Side": self.side, "Qty": self.quantity,
                 "Entry": _ist(self.entry_time)[:5], "Entry price": self.entry_price,
+                "SL": self.stop, "Target": self.target,
                 "Exit": _ist(self.exit_time)[:5] if self.exit_time else "",
                 "Exit price": self.exit_price, "Exit reason": self.exit_reason,
-                "P&L (Rs)": self.pnl}
+                "P&L (Rs)": self.pnl, "Slippage (Rs)": self.slippage, "Held (min)": self.held}
 
 
-def trade_rows(activity: DayActivity) -> list[TradeRow]:
-    rows = [TradeRow(f"trade:{t.trade_id}", "CLOSED", t.symbol, t.direction, t.quantity, t.entry_time,
-                     t.entry_price, t.exit_time, t.exit_price, t.exit_reason, t.net_pnl) for t in activity.trades]
-    rows += [TradeRow(f"open:{p.symbol}", "OPEN", p.symbol, "LONG" if p.quantity > 0 else "SHORT",
+def trade_key(trade: PaperTrade) -> str:
+    return f"trade:{trade.trade_id}"
+
+
+def position_key(position: Position) -> str:
+    return f"open:{position.symbol}"
+
+
+def _minutes(start: datetime, end: datetime) -> float:
+    return round((ensure_utc(end) - ensure_utc(start)).total_seconds() / 60, 1)
+
+
+def trade_rows(activity: DayActivity, now: datetime | None = None) -> list[TradeRow]:
+    rows = [TradeRow(trade_key(t), "CLOSED", t.symbol, t.direction, t.quantity, t.entry_time,
+                     t.entry_price, t.exit_time, t.exit_price, t.exit_reason, t.net_pnl,
+                     stop=current_stop(t.stop_loss, t.details.get("plan")), target=t.target or None,
+                     slippage=t.slippage_cost, held=_minutes(t.entry_time, t.exit_time)) for t in activity.trades]
+    rows += [TradeRow(position_key(p), "OPEN", p.symbol, "LONG" if p.quantity > 0 else "SHORT",
                       abs(p.quantity), p.opened_at, p.avg_price, None, p.last_price, "open (unrealised)",
-                      unrealised_pnl(p)) for p in activity.positions]
+                      unrealised_pnl(p), stop=current_stop(p.stop_loss, p.details.get("plan")),
+                      target=p.target or None, slippage=position_fill(p, None, SIGNAL_INTERVAL).slippage,
+                      held=_minutes(p.opened_at, now) if now else None) for p in activity.positions]
     return sorted(rows, key=lambda r: ensure_utc(r.entry_time))
 
 
@@ -362,6 +403,8 @@ class ChartData:
     rsi_band: tuple[float, float] = (55.0, 70.0)
     rsi_band_short: tuple[float, float] | None = None
     volume_multiplier: float = 1.5
+    trade_times: dict[str, tuple[datetime, datetime]] = field(default_factory=dict)  # trade key -> entry, exit / now
+    fills: dict[str, list[Fill]] = field(default_factory=dict)  # trade key -> fills vs market
 
     expiry_day: bool = False  # options tracks: this day was an options expiry day
     no_data: bool = False  # nothing at all for this day (yet): show NO_DATA, not an empty chart
@@ -369,6 +412,12 @@ class ChartData:
     @property
     def is_options(self) -> bool:
         return is_options(self.track)
+
+    def focus(self, wanted: str | None) -> str | None:
+        """The trade to show: the wanted one if it is on this chart, else the latest."""
+        if wanted in self.trade_times:
+            return wanted
+        return max(self.trade_times, key=lambda k: self.trade_times[k][0]) if self.trade_times else None
 
     def counts(self) -> dict[str, int]:
         """For scripts/check_charts.py and the tests."""
@@ -410,8 +459,8 @@ def build_chart(repos: Any, settings: Settings, track: str, symbol: str, day: da
     if options or cfg.allow_short:  # the options tracks always use the mirror SHORT rule (buy a PUT)
         data.rsi_band_short = (cfg.rsi_short_min, cfg.rsi_short_max)
     if candles.empty:
-        data.notes.append(f"No 5-min candles stored for {symbol} on {day}.")
-    data.markers += signal_markers([s for s in activity.signals if s.symbol == symbol])
+        data.notes.append(f"No 5-min candles stored for {contract_name(symbol)} on {day}.")
+    data.markers += signal_markers([s for s in activity.signals if s.symbol == symbol], activity.trades)
     now = ensure_utc(now) if now is not None else None
     if options:
         trades = [t for t in activity.trades if option_symbol is None or t.symbol == option_symbol]
@@ -419,18 +468,25 @@ def build_chart(repos: Any, settings: Settings, track: str, symbol: str, day: da
         if option_symbol is not None:
             data.premium = load_candles(repos, option_symbol, day, interval, warmup=0)
             if data.premium.empty:
-                data.notes.append(f"No premium candles stored for {option_symbol} on {day} (they are only "
+                data.notes.append(f"No premium candles stored for {contract_name(option_symbol)} on {day} (they are only "
                                   "recorded from 15 Dec 2026, from live ticks). Only the entry and exit "
                                   "points are shown.")
     else:
         trades = [t for t in activity.trades if t.symbol == symbol]
         positions = [p for p in activity.positions if p.symbol == symbol]
+    shown = data.premium if options else candles  # the candles of the panel with the trade's prices
+    shown_interval = interval if options else SIGNAL_INTERVAL
+    reasons = {s.signal_id: s.reason for s in activity.signals}
     for t in trades:
-        data.markers += trade_markers(t, options)
-        data.lines += trade_lines(t, options)
+        fills = trade_fills(t, shown, shown_interval)
+        _add_trade(data, trade_key(t), (t.entry_time, t.exit_time), fills, trade_markers(t, options),
+                   [*level_lines(t, options), *trade_lines(t, options)], reasons.get(t.signal_id or ""))
     for p in positions:
-        data.markers += position_markers(p, options)
-        data.lines += position_lines(p, now or ensure_utc(datetime.now(UTC)), options)
+        until = now or ensure_utc(datetime.now(UTC))
+        fills = [position_fill(p, shown, shown_interval)]
+        _add_trade(data, position_key(p), (p.opened_at, until), fills, position_markers(p, options),
+                   [entry_line(p.avg_price, p.opened_at, until, options, live=True),
+                    *position_lines(p, until, options)], reasons.get(p.signal_id or ""))
         data.open_pnl[p.symbol] = unrealised_pnl(p)
     if candles.empty and not data.markers and (data.premium is None or data.premium.empty):
         data.no_data, data.notes = True, [NO_DATA]  # e.g. today before the market opens
@@ -438,6 +494,58 @@ def build_chart(repos: Any, settings: Settings, track: str, symbol: str, day: da
         data.expiry_day = True
         data.notes.insert(0, expiry_day_note(activity.trades))
     return data
+
+
+def entry_line(price: float, start: datetime, end: datetime, options: bool, live: bool = False) -> Line:
+    return Line("ENTRY", f"Entry {_fmt(price)}", [(start, price), (end, price)], "premium" if options else "price",
+                live=live)
+
+
+def level_lines(trade: PaperTrade, options: bool = False) -> list[Line]:
+    """The entry price (entry to exit) and the exit price (from the exit on)."""
+    return [entry_line(trade.entry_price, trade.entry_time, trade.exit_time, options),
+            Line("EXIT", trade.exit_reason, [(trade.exit_time, trade.exit_price)],
+                 "premium" if options else "price")]
+
+
+def indicator_text(candles: pd.DataFrame, at: datetime) -> str:
+    """The indicators of the last candle that had CLOSED at `at` (what the strategy knew then)."""
+    if candles.empty:
+        return ""
+    closed = candles[candles["timestamp"] + timedelta(minutes=5) <= pd.Timestamp(ensure_utc(at))]
+    if closed.empty:
+        return ""
+    row = closed.iloc[-1]
+    ratio = row["volume"] / row["volume_avg"] if row["volume_avg"] else None
+    parts = [f"{name} {_fmt(float(row[column]), digits)}" for column, name, digits in (
+        ("ema_fast", "EMA fast", 2), ("ema_slow", "EMA slow", 2), ("vwap", "VWAP", 2), ("rsi", "RSI", 1))
+        if not pd.isna(row[column])]
+    if ratio is not None and not pd.isna(ratio):
+        parts.append(f"volume {ratio:.1f}x average")
+    return f"{_ist(row['timestamp'].to_pydatetime())[:5]} candle: " + ", ".join(parts) if parts else ""
+
+
+def _add_trade(data: ChartData, key: str, times: tuple[datetime, datetime], fills: list[Fill],
+               markers: list[Marker], lines: list[Line], entry_reason: str | None) -> None:
+    """Put one trade on the chart; the hover texts also get the reason, slippage and indicators."""
+    data.trade_times[key], data.fills[key] = times, fills
+    by_kind = {f.kind: f for f in fills}
+    for marker in markers:
+        fill = by_kind.get(marker.kind)  # type: ignore[call-overload]
+        if marker.kind == "ENTRY" and entry_reason:
+            marker.text += f"<br>Reason: {entry_reason}"
+        if fill is not None:
+            own_price = marker.price == fill.price  # not the copy on the futures panel
+            marker.alert = fill.outside and own_price
+            marker.text += f"<br>{fill.slippage_text().capitalize()}<br>{fill.range_text().capitalize()}"
+            if fill.outside:
+                marker.text += f"<br><b>{FILL_OUTSIDE}</b>"
+        values = indicator_text(data.candles, marker.at)
+        marker.text += f"<br>{values}" if values else ""
+    for line in lines:
+        line.key = key
+    data.markers += markers
+    data.lines += lines
 
 
 # ---------------------------------------------------------------- selectors

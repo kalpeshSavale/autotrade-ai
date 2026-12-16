@@ -7,4 +7,5 @@ data_cache/
 logs/
 config/settings.json
 config/settings.json.tmp
+config/panel_login.json*
 config/settings_backup_*.json

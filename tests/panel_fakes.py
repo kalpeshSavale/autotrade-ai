@@ -83,4 +83,5 @@ def make_context(settings: Any, repos: Repositories | None, log_dir: Path, bot: 
     return PanelContext(settings=settings, bot=bot or FakeBot(), repos=repos,
                         db_error=None if repos is not None else "not connected",
                         ping=lambda: True, notify=sent.append, log_dir=log_dir, now=lambda: now,
-                        public_ip=lambda: "203.0.113.7", **kwargs)
+                        public_ip=lambda: "203.0.113.7",
+                        **{"login_file": log_dir.parent / "panel_login.json", **kwargs})

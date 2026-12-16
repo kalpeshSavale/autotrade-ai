@@ -36,7 +36,7 @@ from autotrade.panel.auth import password_required  # noqa: E402
 from autotrade.panel.network import (LOCALHOST, NO_PASSWORD_EXIT_CODE, NO_TAILSCALE_EXIT_CODE,  # noqa: E402,F401
                                      TailscaleWatcher, TcpRelay, plan_binding, tailscale_ip)
 
-APP = PROJECT_ROOT / "app" / "control_panel.py"
+APP = PROJECT_ROOT / "app" / "panel_server.py"  # control_panel.py + the cookie routes
 
 
 def build_command(settings: Settings, python: str = sys.executable) -> list[str]:

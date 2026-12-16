@@ -77,7 +77,7 @@ ROBUSTNESS_FIELDS = (
 ALERT_FIELDS = ("telegram_bot_token", "telegram_chat_id", "alerts_trades", "alerts_enabled")
 
 # Control panel and bot control (server). Blank = default.
-PANEL_FIELDS = ("panel_host", "panel_port", "panel_password", "bot_control_backend",
+PANEL_FIELDS = ("panel_host", "panel_port", "panel_password", "panel_remember_days", "bot_control_backend",
                 "bot_service_name", "bot_systemd_use_sudo")
 
 # MongoDB Atlas Administration API key (optional): lets check_setup add this computer's
@@ -352,6 +352,8 @@ class Settings(BaseSettings):
     # Optional: if set (in .env), the panel asks for this password. Plain text or a
     # hash made by scripts\hash_panel_password.py ("pbkdf2_sha256$...").
     panel_password: SecretStr | None = None
+    # "Remember this device": days until the password is asked again (panel/device_login.py).
+    panel_remember_days: int = Field(default=30, ge=1, le=90)
     # How the panel starts/stops the bot: "systemd" (Linux server), "local" (Windows
     # dev: runs scripts\start_trading_day.ps1) or "auto" (systemd on Linux, else local).
     bot_control_backend: Literal["auto", "systemd", "local"] = "auto"

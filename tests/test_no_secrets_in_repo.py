@@ -97,3 +97,4 @@ def test_no_tracked_file_contains_a_secret() -> None:
 def test_env_files_are_ignored_by_git() -> None:
     names = {p.relative_to(ROOT).as_posix() for p in repo_files()}
     assert ".env" not in names and "config/settings.json" not in names
+    assert "config/panel_login.json" not in names

@@ -7,7 +7,7 @@ smartapi-python
 pyotp
 websocket-client
 logzero
-streamlit
+streamlit>=1.68
 plotly
 pytest
 mongomock

@@ -27,7 +27,7 @@ def hash_password(password: str, salt: str | None = None, rounds: int = ROUNDS) 
     return f"{PREFIX}${rounds}${salt}${digest.hex()}"
 
 
-def _configured_text(configured: Any) -> str:
+def configured_text(configured: Any) -> str:
     if configured is None:
         return ""
     raw = configured.get_secret_value() if hasattr(configured, "get_secret_value") else configured
@@ -35,12 +35,12 @@ def _configured_text(configured: Any) -> str:
 
 
 def password_required(settings: Any) -> bool:
-    return bool(_configured_text(getattr(settings, "panel_password", None)))
+    return bool(configured_text(getattr(settings, "panel_password", None)))
 
 
 def verify_password(given: str, configured: Any) -> bool:
     """True if `given` matches PANEL_PASSWORD (hash or plain). Never raises."""
-    expected = _configured_text(configured)
+    expected = configured_text(configured)
     if not expected or not isinstance(given, str):
         return False
     parts = expected.split("$")

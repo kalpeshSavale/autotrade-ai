@@ -1,8 +1,8 @@
 """The control panel's Charts page (READ ONLY: no trading actions, no writes).
 
 Pick a track, a date and a symbol (equity) or option contract (options); or click
-a row of "Trades today" to open its chart. During market hours the page refreshes
-every 15 s (live mode): open positions show their current stop-loss / target and
+a row of "Trades today" to open its chart, zoomed to that trade
+(30 minutes, 1 hour or the day). During market hours the page refreshes every 15 s (live mode): open positions show their current stop-loss / target and
 unrealised P&L. All data comes from panel/chart_data.py; the figure from
 panel/chart_figure.py.
 """
@@ -15,11 +15,13 @@ from typing import Any
 import pandas as pd
 import streamlit as st
 
-from autotrade.panel.chart_data import (FUTURES_PLACEHOLDER, NO_DATA, TIMEFRAMES, TRACKS, TradeRow, build_chart,
-                                        day_activity, equity_symbols, futures_symbol, has_interval, is_options,
+from autotrade.panel.chart_data import (FUTURES_PLACEHOLDER, NO_DATA, TIMEFRAMES, TRACKS, ChartData, TradeRow,
+                                        build_chart, day_activity, equity_symbols, futures_symbol, has_interval, is_options,
                                         option_symbols, trade_rows)
 from autotrade.panel.code_freshness import restart_hint, stale_modules
 from autotrade.panel.chart_figure import CONFIG, build_figure
+from autotrade.panel.chart_trades import DEFAULT_ZOOM, OUTSIDE, ZOOMS
+from autotrade.panel.instrument_names import contract_name, full_name
 from autotrade.panel.status import in_market_hours
 from autotrade.timeutils import ist_today
 
@@ -43,6 +45,7 @@ def _apply_clicked_row(rows: list[TradeRow], selected: list[int], key: str) -> N
     if st.session_state.get("chart_clicked") != (key, row.key):
         st.session_state["chart_clicked"] = (key, row.key)
         st.session_state["chart_symbol"] = row.symbol
+        st.session_state["chart_focus"] = row.key
 
 
 def _choose(label: str, choices: list[str], key: str) -> str | None:
@@ -50,7 +53,7 @@ def _choose(label: str, choices: list[str], key: str) -> str | None:
         return None
     if st.session_state.get(key) not in choices:
         st.session_state[key] = choices[0]
-    return st.selectbox(label, choices, key=key)
+    return st.selectbox(label, choices, key=key, format_func=contract_name)
 
 
 def render(ctx: Any, safe: Any = str) -> None:
@@ -87,14 +90,15 @@ def render(ctx: Any, safe: Any = str) -> None:
 def _chart_body(ctx: Any, track: str, day: date, today: date, safe: Any) -> None:
     repos = ctx.repos
     activity = day_activity(repos, track, day)
-    rows = trade_rows(activity)
+    rows = trade_rows(activity, ctx.now())
     st.subheader("Trades today" if day == today else f"Trades on {day:%d %b %Y}")
     table_key = f"{track}|{day}"
     if rows:
         event = st.dataframe(pd.DataFrame([r.as_dict() for r in rows]), hide_index=True, on_select="rerun",
                              selection_mode="single-row", key=f"chart_rows|{table_key}")
         _apply_clicked_row(rows, list(getattr(getattr(event, "selection", None), "rows", []) or []), table_key)
-        st.caption("Tap a row to open its chart.")
+        st.caption("Tap a row to open and zoom its chart. SL of options_c2 / options_c4: the last stop level "
+                   "(they have no fixed target). Slippage: rupees lost against the market price.")
     else:
         st.caption("No trades for this track on this day.")
 
@@ -123,11 +127,34 @@ def _chart_body(ctx: Any, track: str, day: date, today: date, safe: Any) -> None
                        option_symbol=option_symbol, activity=activity, now=ctx.now())
     for name, pnl in data.open_pnl.items():
         text = "unknown (no price yet)" if pnl is None else f"Rs {pnl:,.2f}"
-        st.info(f"OPEN {safe(name)}: unrealised P&L {text} (before exit charges). Current stop / target "
+        st.info(f"OPEN {safe(full_name(name))}: unrealised P&L {text} (before exit charges). Current stop / target "
                 "are drawn on the chart.")
     if data.no_data:
         st.info(NO_DATA + " Candles, signals and trades appear here once the trader has recorded them.")
         return
     for note in data.notes:
         st.caption(safe(note))
-    st.plotly_chart(build_figure(data), config=CONFIG, key=f"chart|{table_key}|{symbol}|{option_symbol}")
+    focus = data.focus(st.session_state.get("chart_focus"))
+    show_fills(data, focus, safe)
+    left, right = st.columns([3, 1], vertical_alignment="center")
+    zoom = left.radio("Zoom", ZOOMS, index=ZOOMS.index(DEFAULT_ZOOM), horizontal=True, key="chart_zoom",
+                      label_visibility="collapsed")
+    legend = right.toggle("Legend", value=False, key="chart_legend")
+    st.plotly_chart(build_figure(data, zoom=zoom, focus=focus, legend=legend), config=CONFIG,
+                    key=f"chart|{table_key}|{symbol}|{option_symbol}")
+
+
+def show_fills(data: ChartData, focus: str | None, safe: Any = str) -> None:
+    """The selected trade's fills next to the market's high and low of that moment."""
+    fills = data.fills.get(focus or "", [])
+    if not fills:
+        return
+    st.markdown("**Fill vs market**")
+    for fill in fills:
+        if fill.outside:
+            st.markdown(f":red[{safe(fill.text())} — **{OUTSIDE}**]")
+        else:
+            st.markdown(safe(fill.text()))
+    if any(f.outside for f in fills):
+        st.caption("A paper fill is the market price plus slippage (or the best ask / bid), so it can be a little "
+                   "outside the traded range. A large gap means the fill was too good or too bad to be real.")

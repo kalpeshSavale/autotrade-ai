@@ -171,7 +171,11 @@ On your laptop or phone (with Tailscale switched on) open:
 https://<server-name>.<tailnet>.ts.net
 ```
 
-(the address from `tailscale serve status`) and log in with your panel password.
+(the address from `tailscale serve status`) and log in with your panel password. Leave
+"Remember this device" ticked and the phone does not ask again for 30 days, also after the
+app was minimised. Lost a phone? Side menu > **Log out** > **Log out all devices**; changing
+`PANEL_PASSWORD` also logs out every remembered device. The secret behind this is
+`/opt/autotrade/config/panel_login.json` (made automatically, not in git, kept by updates).
 
 The panel **requires** `PANEL_PASSWORD` in `.env` whenever it is reachable through
 Tailscale; without it the panel does not start (`journalctl -u autotrade-panel` says

@@ -4,20 +4,21 @@ Start it with scripts/run_control_panel.py (it reads the address and port from
 the settings: default http://127.0.0.1:8501; on the server the Tailscale address).
 
 Pages: Home (live status, refreshes every 15 s), Charts (read-only candles, signals and
-trades; live every 15 s in market hours), Controls (start / stop / restart /
+trades; live every 15 s in market hours), Market Explainer (read-only: the market and the
+strategies in plain English / Hinglish), Controls (start / stop / restart /
 kill switch), Settings (config/settings.json), Reports (incl. excluded days), Setup, Logs.
 
 Safety:
 * Paper only. EXECUTION_MODE is shown as locked and can never be changed here.
 * Secrets (.env) are never shown or edited; log text is always redacted.
 * Every settings change and every control action goes to the audit log and Telegram.
-* Optional PANEL_PASSWORD (in .env) protects the whole panel.
+* Optional PANEL_PASSWORD (in .env) protects the whole panel; a device can be remembered
+  (panel/login_page.py).
 """
 
 from __future__ import annotations
 
 import sys
-import time
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -34,8 +35,8 @@ from autotrade.options import reenable  # noqa: E402
 from autotrade.panel import charts_page  # noqa: E402
 from autotrade.panel import code_freshness  # noqa: E402
 from autotrade.panel import context as panel_context  # noqa: E402
-from autotrade.panel import auth as panel_auth  # noqa: E402
-from autotrade.panel.auth import password_required, verify_password  # noqa: E402
+from autotrade.panel import explainer_page, login_page  # noqa: E402
+from autotrade.panel.auth import password_required  # noqa: E402
 from autotrade.panel.logs_view import redact, stall_dumps, tail, todays_logs  # noqa: E402
 from autotrade.journal.exclusions import ExclusionError, add_exclusion, remove_exclusion  # noqa: E402
 from autotrade.panel.report_tables import (TRACKS, comparison_tables, daily_rows,  # noqa: E402
@@ -50,7 +51,7 @@ from autotrade.settings_store import (SOURCE_FILE, SettingsChangeError, field_so
                                       ignored_file_keys, should_move)
 from autotrade.timeutils import ist_today  # noqa: E402
 
-PAGES = ["Home", "Charts", "Controls", "Settings", "Reports", "Setup", "Logs"]
+PAGES = ["Home", "Charts", "Market Explainer", "Controls", "Settings", "Reports", "Setup", "Logs"]
 STATE_ICONS = {"running": "🟢", "starting": "🟡", "stopping": "🟠", "stopped": "⚪", "failed": "🔴",
                "unknown": "⚫"}
 REFRESH_SECONDS = 15
@@ -99,24 +100,6 @@ def bot_action(ctx: Any, action: str) -> None:
 
 def confirmed(label: str, key: str) -> bool:
     return st.checkbox(label, key=key)
-
-
-# ---------------------------------------------------------------- password
-
-def password_gate(settings: Settings) -> bool:
-    if not password_required(settings) or st.session_state.get("panel_authed"):
-        return True
-    st.title("AutoTrade AI — control panel")
-    with st.form("login"):
-        given = st.text_input("Password", type="password")
-        submitted = st.form_submit_button("Open")
-    if submitted:
-        if verify_password(given, settings.panel_password):
-            st.session_state["panel_authed"] = True
-            st.rerun()
-        time.sleep(panel_auth.WRONG_PASSWORD_DELAY)  # slows down guessing
-        st.error("Wrong password.")
-    return False
 
 
 # ---------------------------------------------------------------- Home
@@ -614,8 +597,12 @@ def page_charts(ctx: Any) -> None:
     charts_page.render(ctx, safe=safe)
 
 
-RENDER = {"Home": page_home, "Charts": page_charts, "Controls": page_controls, "Settings": page_settings,
-          "Reports": page_reports, "Setup": page_setup, "Logs": page_logs}
+def page_explainer(ctx: Any) -> None:
+    explainer_page.render(ctx, safe=safe)
+
+
+RENDER = {"Home": page_home, "Charts": page_charts, "Market Explainer": page_explainer, "Controls": page_controls,
+          "Settings": page_settings, "Reports": page_reports, "Setup": page_setup, "Logs": page_logs}
 
 
 def main() -> None:
@@ -627,7 +614,7 @@ def main() -> None:
         st.error(f"Settings could not be loaded: {safe(exc)[:1500]}")
         st.info("Fix config/settings.json (or .env), then reload this page.")
         return
-    if not password_gate(ctx.settings):
+    if not login_page.gate(ctx, audit):
         return
     st.sidebar.title("AutoTrade AI")
     st.sidebar.caption("PAPER TRADING ONLY")
@@ -637,6 +624,7 @@ def main() -> None:
         st.warning(code_freshness.restart_hint(stale))
     RENDER[page](ctx)
     st.sidebar.caption(f"{ist_text(ctx.now(), '%d %b %H:%M')} IST")
+    login_page.logout_box(ctx, audit)
 
 
 main()
